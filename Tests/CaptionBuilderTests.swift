@@ -107,4 +107,22 @@ final class CaptionBuilderTests: XCTestCase {
         XCTAssertNotEqual(before.chunks.first?.id, after.chunks.first?.id, "the head did scroll off")
         XCTAssertFalse(after.rewrites(before))
     }
+    func testHeldWidthNeverShrinksWhileTheCaptionIsShown() {
+        let long = build("", "we can go to the")
+        let revised = build("", "we can't go")
+        var width = CaptionBuilder.heldWidth(long, previous: 0)
+        XCTAssertEqual(width, long.naturalWidth)
+
+        width = CaptionBuilder.heldWidth(revised, previous: width)
+        XCTAssertEqual(width, long.naturalWidth, "a shorter interim keeps the capsule as wide")
+
+        let final = build("we can't go to the store")
+        width = CaptionBuilder.heldWidth(final, previous: width)
+        XCTAssertEqual(width, final.naturalWidth, "longer text still grows it")
+    }
+
+    func testHeldWidthResetsWhenTheCaptionEmpties() {
+        let width = CaptionBuilder.heldWidth(build("hello world"), previous: 0)
+        XCTAssertEqual(CaptionBuilder.heldWidth(.empty, previous: width), 0)
+    }
 }
