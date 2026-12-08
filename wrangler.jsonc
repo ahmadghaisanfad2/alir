@@ -13,5 +13,9 @@
   },
   "routes": [
     { "pattern": "alir.fadfad.my.id", "custom_domain": true }
-  ]
+  ],
+  // Branches other than main build a Preview (`npx wrangler preview`), which
+  // fails without this block. Empty: Previews need no settings of their own,
+  // and production keeps using the top-level ones above.
+  "previews": {}
 }

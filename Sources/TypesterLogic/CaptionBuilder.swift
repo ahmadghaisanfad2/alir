@@ -119,4 +119,15 @@ public enum CaptionBuilder {
         let state = CaptionState(chunks: chunks, naturalWidth: 0)
         return CaptionState(chunks: chunks, naturalWidth: measure(state.text))
     }
+
+    /// Width the HUD gives the caption: the widest it has been since it last
+    /// appeared, so it only ever grows while words are on screen.
+    ///
+    /// Streaming providers revise their interim text all the time — a word
+    /// re-spelled shorter, a trailing word dropped, the interim cleared when a
+    /// final lands or on stop. Sized to the text itself, the capsule shrank
+    /// and grew back on each of those, a few times a second.
+    public static func heldWidth(_ caption: CaptionState, previous: CGFloat) -> CGFloat {
+        caption.chunks.isEmpty ? 0 : max(previous, caption.naturalWidth)
+    }
 }

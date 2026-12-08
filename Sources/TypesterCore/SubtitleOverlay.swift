@@ -97,7 +97,11 @@ final class SubtitleViewModel: ObservableObject {
     @Published private(set) var finalText: String = ""
     @Published private(set) var interimText: String = ""
     /// Visible tail of the transcript, rebuilt once per text update.
-    @Published private(set) var caption: CaptionState = .empty
+    @Published private(set) var caption: CaptionState = .empty {
+        didSet { captionWidth = CaptionBuilder.heldWidth(caption, previous: captionWidth) }
+    }
+    /// Width the capsule gives the caption; never shrinks while it is shown.
+    private(set) var captionWidth: CGFloat = 0
     @Published var isActive: Bool = false
     @Published var targetAppName: String = ""
     @Published var targetAppIcon: NSImage?
@@ -160,7 +164,7 @@ final class SubtitleViewModel: ObservableObject {
     var contentWidth: CGFloat {
         switch content {
         case .caption:
-            return caption.naturalWidth
+            return captionWidth
         case .label(let text, _):
             return HUDMetrics.width(of: text, font: HUDMetrics.labelNSFont)
         }
