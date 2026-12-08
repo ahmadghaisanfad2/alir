@@ -4,6 +4,11 @@ All notable changes to Alir (formerly Typester) are documented in this file.
 
 ## [Unreleased]
 
+## [1.28.2] — 2026-12-08
+
+### Fixed
+- **The live caption stops shrinking and growing while you speak.** When a streaming service revised a word into a shorter one, the caption's background shrank and then grew again as new words arrived. It now only grows while words are on screen and resets when the caption clears.
+
 ## [1.28.1] — 2026-12-08
 
 ### Fixed
