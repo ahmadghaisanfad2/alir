@@ -3,9 +3,19 @@ import Foundation
 /// Runs a downloaded cleanup model. `LlamaCleanupEngine` in builds that
 /// include llama.cpp; test doubles otherwise.
 public protocol CleanupModelRunner: Sendable {
+    /// Starts the runtime without loading a model. The first start after an
+    /// install or update compiles GPU code and can take ~10 s on an M1.
+    func warmUp()
     /// Loads the model ahead of use, so the first cleanup does not pay for it.
     func prepare(modelFile: URL) async
+    /// True when `modelFile` is loaded and a cleanup would start right away.
+    func isReady(modelFile: URL) -> Bool
     func clean(_ text: String, modelFile: URL) async throws -> String
+}
+
+public extension CleanupModelRunner {
+    func warmUp() {}
+    func isReady(modelFile: URL) -> Bool { true }
 }
 
 /// Decides, per dictation, whether cleanup runs, and with what.
@@ -71,12 +81,22 @@ public final class TranscriptCleanupService: @unchecked Sendable {
 
     /// The cleaner to use for the next transcript, or `nil` to type it as is.
     /// Called on the main thread when a transcript is ready.
+    ///
+    /// On device, `nil` too while the model is still starting: a cleanup
+    /// queued behind a start-up that takes seconds would only run out its
+    /// time budget, so the paste would wait for nothing. The start-up carries
+    /// on, ready for the next transcript.
     public func activeCleaner() -> TranscriptCleaning? {
         switch engine() {
         case .off:
             return nil
         case .onDevice:
             guard let runner, let file = modelFile() else { return nil }
+            guard runner.isReady(modelFile: file) else {
+                Debug.log("Cleanup: the model is still starting; typing the transcript as is")
+                prewarm()
+                return nil
+            }
             return BoundCleaner(runner: runner, modelFile: file)
         case .cloud:
             return cloudCleaner()
@@ -90,6 +110,15 @@ public final class TranscriptCleanupService: @unchecked Sendable {
         Task.detached(priority: .utility) {
             await runner.prepare(modelFile: file)
         }
+    }
+
+    /// Starts the on-device runtime without loading the model (called at
+    /// launch): its one-time GPU set-up is the slow part, and it should not
+    /// land on the first dictation. The model itself, the memory-heavy part,
+    /// still loads when dictation starts.
+    public func warmUpRuntime() {
+        guard engine() == .onDevice, let runner, modelFile() != nil else { return }
+        runner.warmUp()
     }
 }
 

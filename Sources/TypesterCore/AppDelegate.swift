@@ -152,6 +152,18 @@ public class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // only changes there) and pick up models installed in earlier runs.
         _ = LocalModelStore.shared
         _ = LocalModelStore.cleanup
+        // On-device cleanup's one-time GPU set-up, now rather than during the
+        // first dictation (where it would run out the cleanup's time budget).
+        TranscriptCleanupService.shared.warmUpRuntime()
+        NotificationCenter.default.addObserver(
+            forName: .localModelsChanged,
+            object: LocalModelStore.cleanup,
+            queue: .main
+        ) { _ in
+            // A cleanup model was installed or chosen: have it ready for the
+            // next dictation.
+            TranscriptCleanupService.shared.prewarm()
+        }
         sttProvider = createSTTProvider()
         setupIcons()
         setupStatusItem()

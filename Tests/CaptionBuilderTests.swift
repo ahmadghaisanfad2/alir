@@ -81,4 +81,30 @@ final class CaptionBuilderTests: XCTestCase {
         let loose = build(words, viewport: 130, slack: 120)
         XCTAssertGreaterThan(loose.chunks.count, tight.chunks.count)
     }
+
+    // MARK: Rewrites (shown at once instead of animated)
+
+    func testAddingAndGrowingWordsIsNotARewrite() {
+        let before = build("we can", " go to the")
+        XCTAssertFalse(build("we can", " go to the store").rewrites(before), "new words")
+        XCTAssertFalse(build("we can", " go to the sto").rewrites(build("we can", " go to the st")), "a word growing token by token")
+        XCTAssertFalse(build("we can go to the", "").rewrites(before), "interim turning final unchanged")
+        XCTAssertFalse(build("hello").rewrites(.empty), "the first words")
+    }
+
+    func testReplacingOrDroppingVisibleWordsIsARewrite() {
+        let before = build("", "we can go to the")
+        XCTAssertTrue(build("", "we can't go to").rewrites(before), "words dropped from the end")
+        XCTAssertTrue(build("", "I scream").rewrites(build("", "we can't go to the store")), "a shorter, different line")
+        XCTAssertTrue(build("Ice cream.").rewrites(build("", "I scream")), "final text differs from the interim")
+        XCTAssertTrue(CaptionState.empty.rewrites(before), "everything removed")
+    }
+
+    func testWordsScrollingOffTheFrontAreNotARewrite() {
+        let words = (0..<20).map { "word\($0 % 10)" }
+        let before = build(words.prefix(19).joined(separator: " "), viewport: 130)
+        let after = build(words.joined(separator: " "), viewport: 130)
+        XCTAssertNotEqual(before.chunks.first?.id, after.chunks.first?.id, "the head did scroll off")
+        XCTAssertFalse(after.rewrites(before))
+    }
 }

@@ -47,6 +47,11 @@ public final class LlamaCleanupEngine: CleanupModelRunner, @unchecked Sendable {
     private var context: OpaquePointer?
     private var loadedFile: URL?
     private var idleUnload: DispatchWorkItem?
+    private var backendStarted = false
+
+    /// `loadedFile`, readable from any thread (`isReady`).
+    private let readyLock = NSLock()
+    private var readyFile: URL?
 
     private var observer: NSObjectProtocol?
     /// Set when the process exits; generation stops at the next token.
@@ -84,6 +89,16 @@ public final class LlamaCleanupEngine: CleanupModelRunner, @unchecked Sendable {
     }
 
     // MARK: CleanupModelRunner
+
+    public func warmUp() {
+        queue.async { self.startBackend() }
+    }
+
+    public func isReady(modelFile: URL) -> Bool {
+        readyLock.lock()
+        defer { readyLock.unlock() }
+        return readyFile == modelFile
+    }
 
     public func prepare(modelFile: URL) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -136,7 +151,7 @@ public final class LlamaCleanupEngine: CleanupModelRunner, @unchecked Sendable {
         if loadedFile == file, context != nil { return }
         unload()
         guard FileManager.default.fileExists(atPath: file.path) else { throw LlamaCleanupError.modelMissing }
-        _ = Self.backend
+        startBackend()
 
         let started = Date()
         var modelParams = llama_model_default_params()
@@ -171,6 +186,7 @@ public final class LlamaCleanupEngine: CleanupModelRunner, @unchecked Sendable {
         model = loaded
         context = created
         loadedFile = file
+        setReadyFile(file)
         Debug.log("Cleanup: loaded \(file.deletingLastPathComponent().lastPathComponent) in \(String(format: "%.2f", Date().timeIntervalSince(started))) s")
     }
 
@@ -185,6 +201,24 @@ public final class LlamaCleanupEngine: CleanupModelRunner, @unchecked Sendable {
         context = nil
         model = nil
         loadedFile = nil
+        setReadyFile(nil)
+    }
+
+    /// llama.cpp's backends. On Apple Silicon this compiles ggml's Metal
+    /// shaders, which macOS caches per app: ~9 s on an M1 the first time after
+    /// an install or update, a fraction of a second afterwards.
+    private func startBackend() {
+        guard !backendStarted else { return }
+        let started = Date()
+        _ = Self.backend
+        backendStarted = true
+        Debug.log("Cleanup: llama.cpp runtime started in \(String(format: "%.2f", Date().timeIntervalSince(started))) s")
+    }
+
+    private func setReadyFile(_ file: URL?) {
+        readyLock.lock()
+        readyFile = file
+        readyLock.unlock()
     }
 
     private func scheduleIdleUnload() {

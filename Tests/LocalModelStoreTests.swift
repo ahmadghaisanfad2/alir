@@ -1,4 +1,5 @@
 import XCTest
+import Combine
 @testable import TypesterCore
 
 @MainActor
@@ -86,6 +87,39 @@ final class LocalModelStoreTests: XCTestCase {
         XCTAssertEqual(defaults.string(forKey: "cleanupActiveModelID"), large.model.id)
         XCTAssertEqual(defaults.string(forKey: "localActiveModelID"), small.model.id)
         XCTAssertEqual(cleanup.activeModelFolder, cleanupRoot.appendingPathComponent(large.model.id, isDirectory: true))
+    }
+
+    func testRefreshWithNothingChangedPublishesNothing() async {
+        let store = makeStore(MockModelTransport(fixtures: [small, large]))
+        await install(store, small.model.id)
+        var publishes = 0
+        let subscription = store.objectWillChange.sink { publishes += 1 }
+        defer { subscription.cancel() }
+
+        store.refresh()
+        store.refresh()
+
+        XCTAssertEqual(publishes, 0, "opening the Models pane must not re-render it when nothing changed")
+        XCTAssertTrue(store.state(for: small.model.id).isInstalled)
+    }
+
+    func testFreeDiskJitterIsNotANoticeableHardwareChange() {
+        let base = HardwareProfile(chip: .appleSilicon, memoryBytes: 16 << 30, freeDiskBytes: 100 << 30)
+        var jitter = base
+        jitter.freeDiskBytes = (100 << 30) - (1 << 20)
+        XCTAssertFalse(LocalModelStore.differsNoticeably(jitter, from: base))
+
+        var bigger = base
+        bigger.freeDiskBytes = (100 << 30) - LocalModelStore.freeDiskPublishThreshold
+        XCTAssertTrue(LocalModelStore.differsNoticeably(bigger, from: base))
+
+        var unknown = base
+        unknown.freeDiskBytes = nil
+        XCTAssertTrue(LocalModelStore.differsNoticeably(unknown, from: base))
+
+        var otherChip = base
+        otherChip.chip = .intel
+        XCTAssertTrue(LocalModelStore.differsNoticeably(otherChip, from: base))
     }
 
     func testStateSurvivesRelaunch() async {

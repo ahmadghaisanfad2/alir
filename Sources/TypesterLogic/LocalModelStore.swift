@@ -196,9 +196,15 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
 
     /// Re-reads what is on disk and the Mac's free space. Leaves running
     /// downloads alone.
+    ///
+    /// Publishes only what changed: the Models pane calls this every time it
+    /// opens, and each publish re-renders the whole pane.
     public func refresh() {
         if !fixedHardware {
-            hardware = HardwareProfile.current(storageURL: modelsDirectory)
+            let current = HardwareProfile.current(storageURL: modelsDirectory)
+            if Self.differsNoticeably(current, from: hardware) {
+                hardware = current
+            }
         }
         var updated = states
         for model in catalog where tasks[model.id] == nil {
@@ -207,8 +213,24 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
         for model in externalModels {
             updated[model.id] = diskState(for: model)
         }
-        states = updated
+        if updated != states {
+            states = updated
+        }
         reconcileActiveModel()
+    }
+
+    /// Free space moves by a few bytes all the time; below this it is not
+    /// worth re-rendering for. `install` re-reads the exact figure before it
+    /// checks for room.
+    static let freeDiskPublishThreshold: Int64 = 64 << 20
+
+    static func differsNoticeably(_ new: HardwareProfile, from old: HardwareProfile) -> Bool {
+        guard new.chip == old.chip, new.memoryBytes == old.memoryBytes else { return true }
+        switch (new.freeDiskBytes, old.freeDiskBytes) {
+        case let (new?, old?): return abs(new - old) >= freeDiskPublishThreshold
+        case (nil, nil): return false
+        default: return true
+        }
     }
 
     private func diskState(for model: LocalModel) -> LocalModelInstallState {

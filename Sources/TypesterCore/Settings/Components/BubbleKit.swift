@@ -353,6 +353,10 @@ struct DownloadProgressControl: View {
 
     @State private var hovering = false
     @State private var spin = false
+    /// False until the control has been on screen once. A model that is
+    /// already installed when the pane opens shows its check at once; only a
+    /// download that finishes while the control is visible draws it in.
+    @State private var hasAppeared = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let ringSize: CGFloat = 28
@@ -377,6 +381,7 @@ struct DownloadProgressControl: View {
         .help(helpText)
         .accessibilityLabel(accessibilityText)
         .disabled(!isInteractive)
+        .onAppear { hasAppeared = true }
     }
 
     // MARK: Layout
@@ -514,7 +519,7 @@ struct DownloadProgressControl: View {
             .foregroundStyle(.white)
             .transition(.opacity)
         case .done:
-            AnimatedCheckmark()
+            AnimatedCheckmark(animatesIn: hasAppeared)
                 .frame(width: 12, height: 10)
                 .frame(width: ringSize, height: ringSize)
                 .transition(.scale(scale: 0.4).combined(with: .opacity))
@@ -586,18 +591,26 @@ struct DrawnCheckmark: Shape {
     }
 }
 
-/// `DrawnCheckmark` that animates its stroke from nothing on appear.
+/// `DrawnCheckmark` that animates its stroke from nothing on appear, or is
+/// simply drawn when `animatesIn` is false.
 struct AnimatedCheckmark: View {
     var color: Color = .white
     var lineWidth: CGFloat = 2.4
 
-    @State private var drawn: CGFloat = 0
+    @State private var drawn: CGFloat
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(color: Color = .white, lineWidth: CGFloat = 2.4, animatesIn: Bool = true) {
+        self.color = color
+        self.lineWidth = lineWidth
+        _drawn = State(initialValue: animatesIn ? 0 : 1)
+    }
 
     var body: some View {
         DrawnCheckmark(progress: drawn)
             .stroke(color, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round))
             .onAppear {
+                guard drawn < 1 else { return }
                 if reduceMotion {
                     drawn = 1
                 } else {

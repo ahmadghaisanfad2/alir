@@ -45,8 +45,22 @@ private final class RecordingRunner: CleanupModelRunner, @unchecked Sendable {
     private let lock = NSLock()
     private var _cleaned: [(String, URL)] = []
     private var _prepared: [URL] = []
+    private var _warmUps = 0
+    private var _ready = true
     var cleaned: [(String, URL)] { lock.lock(); defer { lock.unlock() }; return _cleaned }
     var prepared: [URL] { lock.lock(); defer { lock.unlock() }; return _prepared }
+    var warmUps: Int { lock.lock(); defer { lock.unlock() }; return _warmUps }
+    /// Whether the model counts as loaded (a real engine is not until `prepare` ends).
+    var ready: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _ready }
+        set { record { $0._ready = newValue } }
+    }
+
+    func warmUp() {
+        record { $0._warmUps += 1 }
+    }
+
+    func isReady(modelFile: URL) -> Bool { ready }
 
     func prepare(modelFile: URL) async {
         record { $0._prepared.append(modelFile) }
@@ -186,6 +200,38 @@ final class TranscriptCleanupTests: XCTestCase {
         let text = try await cleaner.clean("halo")
         XCTAssertEqual(text, "Cleaned: halo")
         XCTAssertEqual(runner.cleaned.first?.1, file)
+    }
+
+    func testModelStillStartingPastesAtOnceAndKeepsLoading() async throws {
+        let runner = RecordingRunner()
+        runner.ready = false
+        let file = URL(fileURLWithPath: "/models/cleanup-qwen3.5-0.8b/model.gguf")
+        let service = TranscriptCleanupService(isEnabled: { true }, modelFile: { file }, runner: runner)
+
+        XCTAssertNil(service.activeCleaner(), "a start-up that takes seconds must not hold the paste")
+        for _ in 0..<50 where runner.prepared.isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(runner.prepared, [file], "the model keeps loading for the next transcript")
+
+        runner.ready = true
+        XCTAssertNotNil(service.activeCleaner())
+    }
+
+    func testRuntimeWarmsUpAtLaunchOnlyWhenOnDeviceCleanupCanRun() {
+        let file = URL(fileURLWithPath: "/m/model.gguf")
+        let on = RecordingRunner()
+        TranscriptCleanupService(engine: { .onDevice }, modelFile: { file }, runner: on).warmUpRuntime()
+        XCTAssertEqual(on.warmUps, 1)
+        XCTAssertTrue(on.prepared.isEmpty, "launch warms the runtime, not the memory-heavy model")
+
+        let off = RecordingRunner()
+        TranscriptCleanupService(engine: { .off }, modelFile: { file }, runner: off).warmUpRuntime()
+        let cloud = RecordingRunner()
+        TranscriptCleanupService(engine: { .cloud }, modelFile: { file }, runner: cloud).warmUpRuntime()
+        let noModel = RecordingRunner()
+        TranscriptCleanupService(engine: { .onDevice }, modelFile: { nil }, runner: noModel).warmUpRuntime()
+        XCTAssertEqual(off.warmUps + cloud.warmUps + noModel.warmUps, 0)
     }
 
     func testModelFileLivesInTheInstalledFolder() {

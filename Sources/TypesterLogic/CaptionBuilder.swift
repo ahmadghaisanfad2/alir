@@ -30,6 +30,23 @@ public struct CaptionState: Equatable {
     public static let empty = CaptionState()
 
     public var text: String { chunks.map(\.text).joined() }
+
+    /// Whether going from `old` to this caption rewrites words already on
+    /// screen: a word that becomes a different word, or words dropped from the
+    /// end (a revised interim). Adding words, growing a word (sub-word tokens
+    /// arriving) and old words scrolling off the front are not rewrites.
+    ///
+    /// A rewrite should be shown at once: animated, the old and the new words
+    /// are drawn over each other while they cross-fade and slide.
+    public func rewrites(_ old: CaptionState) -> Bool {
+        guard let oldLast = old.chunks.last else { return false }
+        guard let newLast = chunks.last, newLast.id >= oldLast.id else { return true }
+        let newText = Dictionary(chunks.map { ($0.id, $0.text) }, uniquingKeysWith: { first, _ in first })
+        return old.chunks.contains { chunk in
+            guard let text = newText[chunk.id] else { return false }
+            return !text.hasPrefix(chunk.text)
+        }
+    }
 }
 
 /// Turns the streaming transcript into the HUD's one-line caption.

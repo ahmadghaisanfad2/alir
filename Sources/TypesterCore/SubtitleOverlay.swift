@@ -140,9 +140,13 @@ final class SubtitleViewModel: ObservableObject {
     /// Space between finalized and interim text so words never glue together.
     /// Concatenate providers already carry their own spacing.
     var interimJoiner: String? {
+        joiner(final: finalText, interim: interimText)
+    }
+
+    private func joiner(final: String, interim: String) -> String? {
         guard joinStyle == .spaceBetweenUnpadded else { return nil }
-        guard !finalText.isEmpty, !interimText.isEmpty,
-              !finalText.hasSuffix(" "), !interimText.hasPrefix(" ") else { return nil }
+        guard !final.isEmpty, !interim.isEmpty,
+              !final.hasSuffix(" "), !interim.hasPrefix(" ") else { return nil }
         return " "
     }
 
@@ -256,6 +260,26 @@ final class SubtitleViewModel: ObservableObject {
         rebuildCaption()
     }
 
+    // Whether an update would rewrite words on screen (see
+    // `CaptionState.rewrites`), asked before applying it so the controller
+    // can choose to show it at once instead of animating it.
+
+    func finalUpdateRewrites(_ text: String) -> Bool {
+        guard showStreamPreview else { return false }
+        let final = TranscriptJoinPolicy.join(left: finalText, right: text, style: joinStyle)
+        return makeCaption(final: final, interim: "").rewrites(caption)
+    }
+
+    func interimUpdateRewrites(_ text: String) -> Bool {
+        guard showStreamPreview, text != interimText else { return false }
+        return makeCaption(final: finalText, interim: text).rewrites(caption)
+    }
+
+    var processingRewrites: Bool {
+        guard !interimText.isEmpty else { return false }
+        return makeCaption(final: finalText, interim: "").rewrites(caption)
+    }
+
     /// Post-stop waiting state: the edge beam runs; any caption stays put so
     /// nothing jumps, and an empty capsule says "Transcribing".
     func showProcessing(label: String = "Transcribing") {
@@ -288,14 +312,18 @@ final class SubtitleViewModel: ObservableObject {
     }
 
     private func rebuildCaption() {
-        let rebuilt = CaptionBuilder.build(
-            final: finalText,
-            joiner: interimJoiner,
-            interim: interimText,
+        let rebuilt = makeCaption(final: finalText, interim: interimText)
+        if rebuilt != caption { caption = rebuilt }
+    }
+
+    private func makeCaption(final: String, interim: String) -> CaptionState {
+        CaptionBuilder.build(
+            final: final,
+            joiner: joiner(final: final, interim: interim),
+            interim: interim,
             viewportWidth: maxViewportWidth,
             measure: { HUDMetrics.width(of: $0, font: HUDMetrics.captionNSFont) }
         )
-        if rebuilt != caption { caption = rebuilt }
     }
 }
 
@@ -616,12 +644,19 @@ struct CaptionTicker: View {
             ForEach(chunks) { chunk in
                 Text(chunk.text)
                     .foregroundStyle(chunk.isFinal ? palette.primaryText : palette.interimText)
+                    // A word whose text changes shows its new text at once: a
+                    // cross-fade draws both spellings, at different widths.
+                    .contentTransition(.identity)
                     .transition(wordTransition)
             }
         }
         .font(HUDMetrics.captionFont)
         .lineLimit(1)
         .fixedSize()
+        // The line moves as one piece. Otherwise each word animates to its new
+        // place on its own while a new word appears at its final place at
+        // once, so the word before it slides across it.
+        .captionGeometryGroup()
         // Trailing once the line overflows (new words push it left); leading
         // while it fits, so a short line sits right after the icon. At the
         // switch the two alignments coincide, so nothing jumps.
@@ -630,15 +665,17 @@ struct CaptionTicker: View {
         .mask(leadingFade)
     }
 
-    /// New words fade in from a slight blur and offset; words that scroll out
-    /// of the tail window are already off-screen, so they just go.
+    /// New words fade in from a slight blur and offset, with their own
+    /// animation so they do even when a rewrite is shown without one; words
+    /// that scroll out of the tail window are already off-screen, so they
+    /// just go.
     private var wordTransition: AnyTransition {
         guard !reduceMotion else { return .opacity }
         return .asymmetric(
-            insertion: .modifier(
+            insertion: AnyTransition.modifier(
                 active: WordAppearance(progress: 0),
                 identity: WordAppearance(progress: 1)
-            ),
+            ).animation(SubtitleOverlay.captionAnimation),
             removal: .identity
         )
     }
@@ -655,6 +692,17 @@ struct CaptionTicker: View {
             }
             .frame(width: min(HUDMetrics.fadeWidth, viewportWidth))
             Color.black
+        }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func captionGeometryGroup() -> some View {
+        if #available(macOS 14.0, *) {
+            geometryGroup()
+        } else {
+            self
         }
     }
 }
@@ -746,7 +794,7 @@ final class SubtitleOverlay {
     private static let morphSettleDelay: TimeInterval = 0.38
     /// Text updates: soft enough to read as a glide, and it retargets smoothly
     /// when the next interim lands before the last one settled.
-    private static let captionAnimation: Animation = .spring(response: 0.3, dampingFraction: 0.92)
+    static let captionAnimation: Animation = .spring(response: 0.3, dampingFraction: 0.92)
 
     private init() {}
 
@@ -932,20 +980,33 @@ final class SubtitleOverlay {
     func updateFinal(_ text: String) {
         DispatchQueue.main.async {
             guard self.viewModel.showStreamPreview else { return }
-            self.animate(Self.captionAnimation) { self.viewModel.updateFinal(text) }
+            let rewrites = self.viewModel.finalUpdateRewrites(text)
+            self.animateCaption(rewrites: rewrites) { self.viewModel.updateFinal(text) }
         }
     }
 
     func updateInterim(_ text: String) {
         DispatchQueue.main.async {
             guard self.viewModel.showStreamPreview else { return }
-            self.animate(Self.captionAnimation) { self.viewModel.updateInterim(text) }
+            let rewrites = self.viewModel.interimUpdateRewrites(text)
+            self.animateCaption(rewrites: rewrites) { self.viewModel.updateInterim(text) }
         }
     }
 
     func showProcessing(label: String = "Transcribing") {
         DispatchQueue.main.async {
-            self.animate(Self.captionAnimation) { self.viewModel.showProcessing(label: label) }
+            let rewrites = self.viewModel.processingRewrites
+            self.animateCaption(rewrites: rewrites) { self.viewModel.showProcessing(label: label) }
+        }
+    }
+
+    /// Caption updates glide, except rewrites of words already on screen,
+    /// which land at once (new words still fade in): see `CaptionState.rewrites`.
+    private func animateCaption(rewrites: Bool, _ changes: () -> Void) {
+        if rewrites {
+            changes()
+        } else {
+            animate(Self.captionAnimation, changes)
         }
     }
 
