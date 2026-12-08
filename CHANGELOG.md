@@ -4,6 +4,13 @@ All notable changes to Alir (formerly Typester) are documented in this file.
 
 ## [Unreleased]
 
+## [1.28.1] — 2026-12-08
+
+### Fixed
+- **On-device cleanup works on the first dictation.** The first cleanup after installing or updating Alir had to prepare the Mac's graphics processor (about 9 seconds on an M1), which used up the cleanup's whole time limit, so it never finished and your original words were typed after a long wait. Alir now does that preparation when it starts and loads the cleanup model as soon as you install or choose one. If you dictate while the model is still starting, your words are typed straight away instead of after a wait.
+- **Live caption words no longer overlap.** While you speak, a word that was corrected or replaced could slide across its neighbour for a moment. The caption now moves as one line, corrected words change in place, and new words still fade in.
+- **Settings → Models opens smoothly.** The pane no longer redraws itself twice right after it opens, and models that are already installed show their checkmark without replaying its animation.
+
 ## [1.28.0] — 2026-12-05
 
 ### Added
