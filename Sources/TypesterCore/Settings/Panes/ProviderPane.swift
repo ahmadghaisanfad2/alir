@@ -143,7 +143,7 @@ struct ProviderPane: View {
         } else {
             SettingsRow(
                 "Model",
-                subtitle: localModels.activeModel.map { "\($0.languageSummary)" }
+                subtitle: localModels.activeModel.map(\.languageSummary)
                     ?? localModels.activeExternalModel.map { "whisper.cpp · \($0.info.detail)" },
                 systemImage: "cpu",
                 showsDivider: true
@@ -160,10 +160,30 @@ struct ProviderPane: View {
                 .labelsHidden()
                 .fixedSize()
             }
+            if let current = localModels.activePackLanguage {
+                SettingsRow(
+                    "Language",
+                    subtitle: "TinyASR transcribes one language at a time. Get more in Models.",
+                    systemImage: "globe",
+                    showsDivider: true
+                ) {
+                    Picker("Language", selection: Binding(
+                        get: { current.code },
+                        set: { code in TinyASRCatalog.language(code: code).map(localModels.pickLanguage) }
+                    )) {
+                        ForEach(localModels.installedPackLanguages) { language in
+                            Text("\(language.flag) \(language.name)").tag(language.code)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .fixedSize()
+                }
+            }
         }
         SettingsNavigationRow(
             title: "Manage on-device models",
-            subtitle: "Download, switch, or delete Whisper models.",
+            subtitle: "Download, switch, or delete Whisper and TinyASR models.",
             systemImage: "square.and.arrow.down",
             value: installed.isEmpty ? nil : "\(installed.count) installed",
             showsDivider: false

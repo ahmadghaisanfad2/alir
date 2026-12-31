@@ -389,7 +389,7 @@ struct OnboardingView: View {
                 .background(BubbleSurface(cornerRadius: 14, elevation: 8))
             }
 
-            Text("Local runs Whisper on your Mac: free, private, no API key. Text arrives after you stop speaking. You can continue now and download or switch models later in Settings → Models.")
+            Text("Local runs Whisper or TinyASR on your Mac: free, private, no API key. Text arrives after you stop speaking. You can continue now and download or switch models later in Settings → Models.")
                 .font(.system(size: 11))
                 .foregroundStyle(Codex.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)

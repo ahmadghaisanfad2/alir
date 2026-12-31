@@ -19,6 +19,7 @@ Alir lives in your menu bar and lets you dictate text directly into any applicat
 Features:
 - **Multiple providers** — Choose Soniox, Deepgram, OpenAI, OpenRouter, or xAI for speech recognition
 - **On-device dictation** — The **Local** provider runs Whisper on your Mac (Core ML), no API key and no audio leaving the Mac. Install and delete models in Settings → Models, which suggests the best fit for your Mac
+- **TinyASR languages** — A second on-device engine by Telegram: pick your language in Settings → Models → TinyASR and Alir downloads the small pack (32–42 MB) that knows it. Fast on any Mac, one language per dictation; switch languages from the menu bar
 - **Your existing Whisper models** — Already have whisper.cpp `.bin` models (for example from another tool)? Alir finds them in the usual folders or lets you pick any file with "Add existing model…" in Settings → Models, and runs them in place: nothing to download again, and the file is never copied, moved or deleted
 - **Dictation cleanup** — Optional: fixes punctuation, fillers and stutters before paste, either on-device (Qwen 3.5, downloaded in Settings → Models) or with your saved OpenAI, OpenRouter or xAI key. Falls back to your original words if it fails or is slow
 - **Trailing space** — Choose whether each dictation ends with a space (Settings → Dictation)
@@ -156,7 +157,9 @@ swift run dictionary-smoke --build-system native
 ./scripts/build-release.sh
 ```
 
-The release script first runs `scripts/build-llama.sh`, which builds llama.cpp (used for on-device dictation cleanup) and whisper.cpp (used to run Whisper ggml `.bin` files the user already has, via Settings → Models → Your whisper.cpp models) as one static library for both architectures, with a single shared copy of ggml. It needs `cmake` and takes about 3 minutes the first time; the result is cached in `Vendor/llama` (git-ignored). Builds without it still work: the cleanup option then reports that on-device cleanup is not part of the build, and only the downloadable WhisperKit models can be used. After adding or removing `Vendor/llama`, run `swift package reset` once (SwiftPM caches the manifest).
+The release script first runs `scripts/build-llama.sh`, which builds llama.cpp (used for on-device dictation cleanup) and whisper.cpp (used to run Whisper ggml `.bin` files the user already has, via Settings → Models → Your whisper.cpp models) as one static library for both architectures, with a single shared copy of ggml. It needs `cmake` and takes about 3 minutes the first time; the result is cached in `Vendor/llama` (git-ignored). Builds without it still work: the cleanup option then reports that on-device cleanup is not part of the build, and only the downloadable WhisperKit models can be used. After adding or removing `Vendor/llama` or `Vendor/tinyasr`, run `swift package reset` once (SwiftPM caches the manifest).
+
+It then runs `scripts/build-tinyasr.sh`, which builds [TinyASR](https://github.com/dkaraush/tinyasr) (Apache 2.0) from a pinned commit into `Vendor/tinyasr` (git-ignored). It needs Rust with the `aarch64-apple-darwin` and `x86_64-apple-darwin` targets and takes under a minute. Builds without it still work: the TinyASR languages are then shown as unavailable.
 
 This creates a universal binary (arm64 + x86_64), signs it if you have a Developer ID certificate, and packages `Alir.app` into a DMG at `dist/Alir-x.x.x.dmg`. The bundle identifier
 (`com.typester.app`), executable name, Keychain/UserDefaults keys, `TYPESTER_*`

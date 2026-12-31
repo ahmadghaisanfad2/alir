@@ -164,6 +164,14 @@ public class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // next dictation.
             TranscriptCleanupService.shared.prewarm()
         }
+        // The Language submenu depends on the active Local model.
+        NotificationCenter.default.addObserver(
+            forName: .localModelsChanged,
+            object: LocalModelStore.shared,
+            queue: .main
+        ) { [weak self] _ in
+            self?.rebuildMenu()
+        }
         sttProvider = createSTTProvider()
         setupIcons()
         setupStatusItem()
@@ -1387,6 +1395,9 @@ public class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let langMenuItem = NSMenuItem(title: "Languages", action: nil, keyEquivalent: "")
             langMenuItem.submenu = langMenu
             menu.addItem(langMenuItem)
+        } else if SettingsStore.shared.sttProvider == .local,
+                  let langMenuItem = Self.packLanguageMenuItem(store: .shared, target: self) {
+            menu.addItem(langMenuItem)
         }
 
         menu.addItem(.separator())
@@ -2010,6 +2021,34 @@ public class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         SettingsStore.shared.languageHints = hints
         rebuildMenu()
+    }
+
+    /// "Language" submenu for TinyASR: one language at a time, from the packs
+    /// on this Mac. nil when another Local model is active.
+    static func packLanguageMenuItem(store: LocalModelStore, target: AnyObject) -> NSMenuItem? {
+        guard let current = store.activePackLanguage else { return nil }
+        let submenu = NSMenu()
+        for language in store.installedPackLanguages {
+            let item = NSMenuItem(
+                title: "\(language.flag) \(language.name)",
+                action: #selector(selectPackLanguage(_:)),
+                keyEquivalent: ""
+            )
+            item.target = target
+            item.representedObject = language.code
+            item.state = language == current ? .on : .off
+            submenu.addItem(item)
+        }
+        let menuItem = NSMenuItem(title: "Language", action: nil, keyEquivalent: "")
+        menuItem.submenu = submenu
+        return menuItem
+    }
+
+    /// Rebuilds the menu through `.localModelsChanged`.
+    @objc private func selectPackLanguage(_ sender: NSMenuItem) {
+        guard let code = sender.representedObject as? String,
+              let language = TinyASRCatalog.language(code: code) else { return }
+        LocalModelStore.shared.pickLanguage(language)
     }
 
     // MARK: - Hotkey

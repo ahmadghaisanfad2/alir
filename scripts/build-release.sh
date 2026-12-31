@@ -37,6 +37,9 @@ mkdir -p "$BUILD_DIR"
 # Package.swift, which only links them when the XCFramework exists.
 "$SCRIPT_DIR/build-llama.sh"
 
+# TinyASR, the Local provider's one-language-at-a-time engine. Same caching.
+"$SCRIPT_DIR/build-tinyasr.sh"
+
 # Newer SwiftPM/Xcode write a single .build/release/typester and overwrite it per
 # --arch build, so copy each arch aside before the next build.
 
@@ -82,6 +85,10 @@ cp "Assets/MenuBarIcon@2x.png" "$APP_BUNDLE/Contents/Resources/"
 cp "Assets/donate-qris.png" "$APP_BUNDLE/Contents/Resources/"
 cp "Assets/dictation-start.wav" "$APP_BUNDLE/Contents/Resources/"
 cp "Assets/dictation-stop.wav" "$APP_BUNDLE/Contents/Resources/"
+
+# Licenses of the libraries linked in (Apache 2.0 and MIT ask for a copy).
+mkdir -p "$APP_BUNDLE/Contents/Resources/Licenses"
+cp "$PROJECT_DIR"/Vendor/*/LICENSE-* "$APP_BUNDLE/Contents/Resources/Licenses/"
 
 # Create Info.plist
 cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
