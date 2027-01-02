@@ -4,6 +4,8 @@ All notable changes to Alir (formerly Typester) are documented in this file.
 
 ## [Unreleased]
 
+## [1.30.0] — 2027-01-02
+
 ### Added
 - **Dictate in several languages with TinyASR.** Check every language you speak in Settings → Models → TinyASR (or in the menu bar → **Languages**), and Alir tells them apart each time you pause: an Indonesian sentence, then an English one, then an Arabic one, all in one dictation. Detection runs on your Mac and comes with the app. A switch in the middle of a sentence, without a pause, is still written in one language. Each pack in use takes roughly 140 MB of memory while dictating.
 
