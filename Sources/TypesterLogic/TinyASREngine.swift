@@ -105,13 +105,18 @@ enum Gunzip {
 #if TYPESTER_TINYASR
 import tinyasr
 
-/// On-device transcription through TinyASR, for one chosen language.
+/// On-device transcription through TinyASR, for one or several languages.
+///
+/// `language` is one TinyASR code, or several joined with commas, the main one
+/// first. With several, `TinyASRLanguageSwitching` decides which part of the
+/// recording is in which language. `modelFolder` is the pack of any of them:
+/// the packs of the others are its neighbours.
 ///
 /// Everything the library touches lives on one serial queue, because its
 /// objects are not thread-safe. Cancelling the awaiting task stops before the
 /// next piece of speech (at most 20 s of audio, a fraction of a second of
-/// work). The pack stays loaded between dictations and is unloaded after ten
-/// idle minutes, when another engine takes over, or when it is deleted.
+/// work). Packs stay loaded between dictations and are unloaded after ten idle
+/// minutes, when another engine takes over, or when they are no longer used.
 public final class TinyASREngine: LocalTranscriptionEngine, @unchecked Sendable {
     public static let shared = TinyASREngine()
 
@@ -121,8 +126,11 @@ public final class TinyASREngine: LocalTranscriptionEngine, @unchecked Sendable 
     private let queue = DispatchQueue(label: "app.alir.tinyasr", qos: .userInitiated)
 
     // Queue-confined.
-    private var models: OpaquePointer?
-    private var loadedFolder: URL?
+    /// Loaded packs by folder.
+    private var packs: [URL: OpaquePointer] = [:]
+    private var detector: TinyASRLanguageDetector?
+    /// Where the last dictation ended, so an unclear start continues in it.
+    private var lastLanguage: String?
     private var idleUnload: DispatchWorkItem?
 
     private var observer: NSObjectProtocol?
@@ -134,25 +142,26 @@ public final class TinyASREngine: LocalTranscriptionEngine, @unchecked Sendable 
             queue: nil
         ) { [weak self] note in
             guard let removed = note.userInfo?["removedFolder"] as? URL else { return }
-            self?.queue.async {
-                guard let self, self.loadedFolder?.standardizedFileURL == removed.standardizedFileURL else { return }
-                self.unload()
-            }
+            self?.queue.async { self?.unload(removed.standardizedFileURL) }
         }
     }
 
     deinit {
         if let observer { NotificationCenter.default.removeObserver(observer) }
-        if let models { tinyasr_free(models) }
+        packs.values.forEach { tinyasr_free($0) }
     }
 
     // MARK: LocalTranscriptionEngine
 
     public func prepare(modelFolder: URL) async {
+        await prepare(modelFolder: modelFolder, language: nil)
+    }
+
+    public func prepare(modelFolder: URL, language: String?) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async {
                 do {
-                    try self.load(modelFolder)
+                    try self.load(Self.choices(language, modelFolder: modelFolder))
                 } catch {
                     Debug.log("Local: preparing \(modelFolder.lastPathComponent) failed: \(error.localizedDescription)")
                 }
@@ -171,11 +180,16 @@ public final class TinyASREngine: LocalTranscriptionEngine, @unchecked Sendable 
                     defer { self.scheduleIdleUnload() }
                     continuation.resume(with: Result {
                         if cancelled.isSet { throw CancellationError() }
-                        try self.load(modelFolder)
+                        let choices = Self.choices(language, modelFolder: modelFolder)
+                        try self.load(choices)
                         let started = Date()
-                        let text = try self.run(samples: samples, language: language, prompt: prompt, cancelled: cancelled)
+                        var words: [TinyASRText.Word] = []
+                        for (choice, range) in self.plan(samples, choices: choices) {
+                            words += try self.run(samples: samples[range], choice: choice, prompt: prompt, cancelled: cancelled)
+                            self.lastLanguage = choice.code
+                        }
                         Debug.log("Local: TinyASR transcribed \(String(format: "%.1f", Double(samples.count) / 16_000)) s in \(String(format: "%.2f", Date().timeIntervalSince(started))) s")
-                        return text
+                        return TinyASRText.join(words)
                     })
                 }
             }
@@ -187,18 +201,76 @@ public final class TinyASREngine: LocalTranscriptionEngine, @unchecked Sendable 
     public func releaseModel() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async {
-                self.unload()
+                self.unloadAll()
                 continuation.resume()
             }
         }
     }
 
+    // MARK: Languages (queue only)
+
+    /// A language to recognize, and the pack that knows it.
+    private struct Choice {
+        let code: String
+        let folder: URL
+    }
+
+    private static func choices(_ language: String?, modelFolder: URL) -> [Choice] {
+        let codes = (language ?? "").split(separator: ",").map(String.init)
+        // No language is an error in TinyASR, whose message then says so.
+        guard codes.count > 1 else {
+            return [Choice(code: codes.first ?? "", folder: modelFolder.standardizedFileURL)]
+        }
+        let parent = modelFolder.deletingLastPathComponent()
+        return codes.map { code in
+            let pack = TinyASRCatalog.language(code: code)?.packID ?? modelFolder.lastPathComponent
+            return Choice(code: code, folder: parent.appendingPathComponent(pack, isDirectory: true).standardizedFileURL)
+        }
+    }
+
+    /// Which part of the recording to recognize in which language.
+    private func plan(_ samples: [Float], choices: [Choice]) -> [(Choice, Range<Int>)] {
+        let previous = choices.firstIndex { $0.code == lastLanguage } ?? 0
+        guard choices.count > 1, let detector else { return [(choices[previous], 0..<samples.count)] }
+        let started = Date()
+        let pieces = TinyASRLanguageSwitching.pieces(of: samples)
+        let evidence = pieces.map { detector.evidence(in: samples[$0], languages: choices.map(\.code)) }
+        let languages = TinyASRLanguageSwitching.languages(for: evidence, previous: previous)
+        let runs = TinyASRLanguageSwitching.runs(pieces: pieces, languages: languages)
+        Debug.log("Local: TinyASR heard \(runs.map { choices[$0.language].code }.joined(separator: ", ")) in \(pieces.count) pieces, \(String(format: "%.2f", Date().timeIntervalSince(started))) s")
+        return runs.map { (choices[$0.language], $0.samples) }
+    }
+
     // MARK: Model lifetime (queue only)
 
-    private func load(_ folder: URL) throws {
-        let folder = folder.standardizedFileURL
-        if loadedFolder == folder, models != nil { return }
-        unload()
+    /// Loads the packs of `choices` and lets go of every other one.
+    private func load(_ choices: [Choice]) throws {
+        let wanted = Set(choices.map(\.folder))
+        for folder in packs.keys where !wanted.contains(folder) { unload(folder) }
+        for folder in wanted where packs[folder] == nil { packs[folder] = try Self.loadPack(folder) }
+
+        guard choices.count > 1 else {
+            detector = nil
+            return
+        }
+        guard detector == nil else { return }
+        do {
+            detector = try TinyASRLanguageDetector(
+                file: TinyASRLanguageDetector.bundledFile,
+                voiceDetector: Self.voiceDetector(in: choices[0].folder),
+                threads: Self.performanceCores
+            )
+        } catch {
+            // Dictation still works, in the language used last.
+            Debug.log("Local: TinyASR cannot tell languages apart: \(error.localizedDescription)")
+        }
+    }
+
+    private static func voiceDetector(in folder: URL) throws -> Data {
+        try Gunzip.unpack(Data(contentsOf: folder.appendingPathComponent(TinyASRCatalog.voiceDetectorFileName), options: .mappedIfSafe))
+    }
+
+    private static func loadPack(_ folder: URL) throws -> OpaquePointer {
         let modelFile = folder.appendingPathComponent(TinyASRCatalog.modelFileName)
         let detectorFile = folder.appendingPathComponent(TinyASRCatalog.voiceDetectorFileName)
         guard FileManager.default.fileExists(atPath: modelFile.path),
@@ -211,7 +283,7 @@ public final class TinyASREngine: LocalTranscriptionEngine, @unchecked Sendable 
         let created: OpaquePointer?
         do {
             let model = try Gunzip.unpack(Data(contentsOf: modelFile, options: .mappedIfSafe))
-            let detector = try Gunzip.unpack(Data(contentsOf: detectorFile, options: .mappedIfSafe))
+            let detector = try voiceDetector(in: folder)
             created = model.withUnsafeBytes { model in
                 detector.withUnsafeBytes { detector in
                     tinyasr_load(
@@ -227,27 +299,28 @@ public final class TinyASREngine: LocalTranscriptionEngine, @unchecked Sendable 
         guard let created else {
             throw LocalTranscriptionError.engine("TinyASR could not load \(folder.lastPathComponent): \(String(cString: message))")
         }
-        tinyasr_set_threads(created, Self.performanceCores)
-        models = created
-        loadedFolder = folder
+        tinyasr_set_threads(created, performanceCores)
         Debug.log("Local: TinyASR loaded \(folder.lastPathComponent) in \(String(format: "%.2f", Date().timeIntervalSince(started))) s")
+        return created
     }
 
-    private func unload() {
+    private func unload(_ folder: URL) {
+        guard let pack = packs.removeValue(forKey: folder) else { return }
+        tinyasr_free(pack)
+        Debug.log("Local: TinyASR unloaded \(folder.lastPathComponent)")
+    }
+
+    private func unloadAll() {
         idleUnload?.cancel()
         idleUnload = nil
-        if let models {
-            tinyasr_free(models)
-            Debug.log("Local: TinyASR unloaded \(loadedFolder?.lastPathComponent ?? "model")")
-        }
-        models = nil
-        loadedFolder = nil
+        packs.keys.forEach(unload)
+        detector = nil
     }
 
     private func scheduleIdleUnload() {
         idleUnload?.cancel()
-        guard loadedFolder != nil else { return }
-        let work = DispatchWorkItem { [weak self] in self?.unload() }
+        guard !packs.isEmpty else { return }
+        let work = DispatchWorkItem { [weak self] in self?.unloadAll() }
         idleUnload = work
         queue.asyncAfter(deadline: .now() + Self.idleUnloadDelay, execute: work)
     }
@@ -269,18 +342,17 @@ public final class TinyASREngine: LocalTranscriptionEngine, @unchecked Sendable 
 
     // MARK: Decoding (queue only)
 
-    private func run(samples: [Float], language: String?, prompt: String?, cancelled: CancelFlag) throws -> String {
-        guard let models else { throw LocalTranscriptionError.noModelInstalled }
+    private func run(samples: ArraySlice<Float>, choice: Choice, prompt: String?, cancelled: CancelFlag) throws -> [TinyASRText.Word] {
+        guard let pack = packs[choice.folder] else { throw LocalTranscriptionError.noModelInstalled }
         var message = [CChar](repeating: 0, count: 512)
-        // No language is an error in TinyASR; its message then says so.
-        guard let file = tinyasr_file_new(models, language ?? "", 0, &message, message.count) else {
+        guard let file = tinyasr_file_new(pack, choice.code, 0, &message, message.count) else {
             throw LocalTranscriptionError.engine(String(cString: message))
         }
         defer { tinyasr_file_free(file) }
         if let context = TinyASRText.context(fromPrompt: prompt) {
             tinyasr_file_set_context(file, context, nil, nil, 0)
         }
-        for chunk in [TinyASRText.leadingSilence, samples] {
+        for chunk in [TinyASRText.leadingSilence[...], samples] {
             chunk.withUnsafeBufferPointer { tinyasr_file_push(file, $0.baseAddress, $0.count) }
         }
         tinyasr_file_finish(file)
@@ -295,7 +367,71 @@ public final class TinyASREngine: LocalTranscriptionEngine, @unchecked Sendable 
             }
         }
         if cancelled.isSet { throw CancellationError() }
-        return TinyASRText.join(words)
+        return words
+    }
+}
+
+/// TinyASR's spoken-language detector (tinylid). Not thread-safe as used here:
+/// it belongs to the engine's queue.
+final class TinyASRLanguageDetector {
+    private struct Failure: Error, LocalizedError {
+        let errorDescription: String?
+    }
+
+    private let model: OpaquePointer
+    /// The detector's own languages, in the order of its output.
+    let classes: [String]
+
+    /// In the app's Resources (see build-release.sh); for `swift run` and
+    /// tests, where build-tinyasr.sh put it.
+    static var bundledFile: URL? {
+        let name = "tinylid.bin.gz"
+        let development = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Vendor/tinyasr", isDirectory: true)
+        return [Bundle.main.resourceURL, development]
+            .compactMap { $0?.appendingPathComponent(name) }
+            .first { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    init(file: URL?, voiceDetector: Data, threads: UInt32) throws {
+        guard let file else { throw Failure(errorDescription: "its model is missing from the app") }
+        let data = try Gunzip.unpack(Data(contentsOf: file, options: .mappedIfSafe))
+        guard let model = data.withUnsafeBytes({ tinylid_load($0.bindMemory(to: UInt8.self).baseAddress, $0.count) }) else {
+            throw Failure(errorDescription: "its model could not be read")
+        }
+        tinylid_set_threads(model, threads)
+        _ = voiceDetector.withUnsafeBytes { tinylid_set_vad(model, $0.bindMemory(to: UInt8.self).baseAddress, $0.count) }
+        self.model = model
+        classes = (0..<tinylid_num_languages(model)).map { String(cString: tinylid_language(model, $0)) }
+    }
+
+    deinit { tinylid_free(model) }
+
+    /// Compares `languages` (TinyASR codes) on the speech in `samples`.
+    func evidence(in samples: ArraySlice<Float>, languages: [String]) -> TinyASRLanguageSwitching.Evidence {
+        let nothing = TinyASRLanguageSwitching.Evidence.none(languages: languages.count)
+        var speech = [Float](repeating: 0, count: samples.count)
+        let length = samples.withUnsafeBufferPointer { tinylid_speech(model, $0.baseAddress, $0.count, &speech) }
+        guard length > 0 else { return nothing }
+
+        var chances = [Float](repeating: 0, count: classes.count)
+        guard tinylid_predict_parallel(model, speech, Int(length), UInt32(TinyASRLanguageSwitching.sampleRate), 0, &chances) == 0 else {
+            return nothing
+        }
+        // Also counts a close relative that was not picked (Malay) towards the
+        // picked language it resembles most (Indonesian).
+        var restricted = chances
+        guard tinylid_restrict(model, chances, languages.joined(separator: ","), &restricted) == 0 else { return nothing }
+        let shares = languages.map { code -> Double in
+            let name = TinyASRCatalog.spokenLanguage(ofCode: code)
+            return classes.firstIndex(of: name).map { Double(restricted[$0]) } ?? 0
+        }
+        let total = shares.reduce(0, +)
+        guard total > 0 else { return nothing }
+        return .init(
+            shares: shares.map { $0 / total },
+            speech: Double(length) / Double(TinyASRLanguageSwitching.sampleRate)
+        )
     }
 }
 

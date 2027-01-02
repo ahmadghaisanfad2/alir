@@ -126,7 +126,12 @@ struct ProviderPane: View {
     /// way to the Models pane to download or delete them.
     @ViewBuilder
     private var localModelRows: some View {
-        let installed = localModels.installedModels.map { (id: $0.id, name: $0.name) }
+        let catalogModels = localModels.installedModels
+        let packs = catalogModels.filter { $0.family == .tinyASR }
+        // However many packs TinyASR uses, it is one choice here.
+        let tinyASR = packs.first { $0.id == localModels.activeModelID } ?? packs.first
+        let installed = (tinyASR.map { [(id: $0.id, name: "TinyASR")] } ?? [])
+            + catalogModels.filter { $0.family != .tinyASR }.map { (id: $0.id, name: $0.name) }
             + localModels.externalModels
                 .filter { localModels.state(for: $0.id).isInstalled }
                 .map { (id: $0.id, name: "\($0.displayName) · \($0.fileName)") }
@@ -143,7 +148,9 @@ struct ProviderPane: View {
         } else {
             SettingsRow(
                 "Model",
-                subtitle: localModels.activeModel.map(\.languageSummary)
+                subtitle: localModels.isTinyASRActive
+                    ? "Small and fast, with a pack per language."
+                    : localModels.activeModel.map(\.languageSummary)
                     ?? localModels.activeExternalModel.map { "whisper.cpp · \($0.info.detail)" },
                 systemImage: "cpu",
                 showsDivider: true
@@ -160,24 +167,14 @@ struct ProviderPane: View {
                 .labelsHidden()
                 .fixedSize()
             }
-            if let current = localModels.activePackLanguage {
+            if localModels.isTinyASRActive {
                 SettingsRow(
-                    "Language",
-                    subtitle: "TinyASR transcribes one language at a time. Get more in Models.",
+                    "Languages",
+                    subtitle: "Check every language you dictate in. With several, Alir switches when you pause. Get more in Models.",
                     systemImage: "globe",
                     showsDivider: true
                 ) {
-                    Picker("Language", selection: Binding(
-                        get: { current.code },
-                        set: { code in TinyASRCatalog.language(code: code).map(localModels.pickLanguage) }
-                    )) {
-                        ForEach(localModels.installedPackLanguages) { language in
-                            Text("\(language.flag) \(language.name)").tag(language.code)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                    .fixedSize()
+                    TinyASRLanguageMenu(store: localModels, offersDownloads: false)
                 }
             }
         }

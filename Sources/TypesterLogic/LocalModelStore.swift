@@ -69,14 +69,10 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
     @Published public private(set) var hardware: HardwareProfile
     /// whisper.cpp model files added from disk, in the order they were added.
     @Published public private(set) var externalModels: [LocalExternalModel] = []
-    /// The language picked in each TinyASR pack, by pack id. Kept per pack so
-    /// that looking at another language's pack never changes the language of
-    /// the one in use.
-    @Published public private(set) var packLanguages: [String: String] = [:]
-    /// Pack of a language picked while dictating with TinyASR but not
-    /// downloaded yet. It takes over once installed, so the language shown as
-    /// picked is the one in use.
-    private var awaitedPackID: String?
+    /// TinyASR codes of the languages the user dictates in, in the order they
+    /// were picked: the first is the main one. Their packs may still have to be
+    /// downloaded; `tinyASRLanguages` are the ones in use.
+    @Published public private(set) var pickedTinyASRCodes: [String] = []
 
     public let catalog: [LocalModel]
     public let modelsDirectory: URL
@@ -93,11 +89,13 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
 
     private let snapshotLock = NSLock()
     private var activeFolderSnapshot: URL?
-    private var packLanguagesSnapshot: [String: String] = [:]
+    private var tinyASRCodesSnapshot: [String] = []
 
     private let activeModelKey: String
     /// Where the external models are remembered; nil for stores without them.
     private let externalModelsKey: String?
+    private static let tinyASRLanguagesKey = "tinyASRLanguages"
+    /// Alir 1.29 used one pack at a time and kept a language for each.
     private static let packLanguagesKey = "tinyASRPackLanguages"
     /// Seconds between progress updates sent to SwiftUI.
     private static let progressInterval: TimeInterval = 1.0 / 15
@@ -127,10 +125,11 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
         self.externalModelsKey = externalModelsKey
         self.activeModelID = defaults.string(forKey: activeModelKey)
         self.externalModels = Self.loadExternalModels(defaults: defaults, key: externalModelsKey)
-        self.packLanguages = defaults.dictionary(forKey: Self.packLanguagesKey) as? [String: String] ?? [:]
-        self.packLanguagesSnapshot = packLanguages
+        self.pickedTinyASRCodes = defaults.stringArray(forKey: Self.tinyASRLanguagesKey) ?? []
         emptyTrash()
+        let hasNoPicks = defaults.object(forKey: Self.tinyASRLanguagesKey) == nil
         refresh()
+        if hasNoPicks { adoptPackLanguages() }
     }
 
     private let fixedHardware: Bool
@@ -178,10 +177,10 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
         activeModelID.flatMap(externalModel(for:))
     }
 
-    /// Name of the active model, catalog or added. For a TinyASR pack, the
-    /// language in use rather than every language it holds.
+    /// Name of the active model, catalog or added. For TinyASR, the languages
+    /// in use rather than every language of a pack.
     public var activeModelName: String? {
-        if let language = activePackLanguage { return "TinyASR (\(language.name))" }
+        if isTinyASRActive { return "TinyASR (\(tinyASRLanguages.map(\.name).inWords))" }
         return activeModel?.name ?? activeExternalModel?.displayName
     }
 
@@ -301,7 +300,8 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
     private func reconcileActiveModel() {
         var active = activeModelID
         if let id = active, !state(for: id).isInstalled {
-            active = nil
+            // TinyASR stays in use while any of its languages is left.
+            active = TinyASRCatalog.isPack(id) ? tinyASRLanguages.first?.packID : nil
         }
         if active == nil {
             active = fallbackModel()?.id
@@ -314,7 +314,16 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
         activeModelID.map { state(for: $0).isInstalled } ?? false
     }
 
+    /// TinyASR is one choice however many packs it uses, and is remembered as
+    /// the pack of its main language.
     private func setActiveID(_ id: String?) {
+        var id = id
+        if let pack = id, TinyASRCatalog.isPack(pack) {
+            if tinyASRLanguages.isEmpty, let main = TinyASRCatalog.languages(inPack: pack).first {
+                savePicks(pickedTinyASRCodes + [main.code])
+            }
+            id = tinyASRLanguages.first?.packID ?? pack
+        }
         if activeModelID != id {
             activeModelID = id
         }
@@ -324,8 +333,10 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
             defaults.removeObject(forKey: activeModelKey)
         }
         let folder = id.map(modelLocation(for:))
+        let codes = tinyASRLanguages.map(\.code)
         snapshotLock.lock()
         activeFolderSnapshot = folder
+        tinyASRCodesSnapshot = codes
         snapshotLock.unlock()
     }
 
@@ -334,7 +345,6 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
     /// Makes an installed model the one Local transcription uses.
     public func setActive(_ id: String) {
         guard state(for: id).isInstalled else { return }
-        awaitedPackID = nil
         setActiveID(id)
         NotificationCenter.default.post(name: .localModelsChanged, object: self)
     }
@@ -407,8 +417,9 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
         }
         resumePoints[id] = nil
         moveToTrash(stagingFolder(for: id))
-        if !state(for: id).isInstalled, tasks[id] == nil {
-            states[id] = .notInstalled
+        if !state(for: id).isInstalled {
+            if tasks[id] == nil { states[id] = .notInstalled }
+            dropPicks(ofPack: id)
         }
     }
 
@@ -426,15 +437,12 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
             task.cancel()
         }
         let folder = installedFolder(for: id)
-        let wasActive = activeModelID == id
         states[id] = .notInstalled
         resumePoints[id] = nil
-        if wasActive {
-            setActiveID(nil)
-        }
+        dropPicks(ofPack: id)
+        reconcileActiveModel()
         moveToTrash(folder)
         moveToTrash(stagingFolder(for: id))
-        reconcileActiveModel()
         NotificationCenter.default.post(
             name: .localModelsChanged,
             object: self,
@@ -444,53 +452,83 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
 
     // MARK: TinyASR languages
 
-    /// The language a pack transcribes in: the one picked for it, else its
-    /// main language.
-    public func language(inPack id: String) -> TinyASRLanguage? {
-        Self.language(inPack: id, picked: packLanguages)
+    /// Whether dictation with the Local provider runs on TinyASR.
+    public var isTinyASRActive: Bool {
+        activeModelID.map(TinyASRCatalog.isPack) ?? false
     }
 
-    private static func language(inPack id: String, picked: [String: String]) -> TinyASRLanguage? {
-        let languages = TinyASRCatalog.languages(inPack: id)
-        return languages.first { $0.code == picked[id] } ?? languages.first
+    /// The languages TinyASR listens for: picked, and on this Mac. The main one
+    /// first. With several, Alir tells them apart.
+    public var tinyASRLanguages: [TinyASRLanguage] {
+        pickedTinyASRCodes
+            .compactMap(TinyASRCatalog.language(code:))
+            .filter { state(for: $0.packID).isInstalled }
     }
 
-    /// TinyASR code for the model in `folder`, or nil when it is not a TinyASR
-    /// pack. Safe from any thread.
-    public func packLanguageCode(forModelAt folder: URL) -> String? {
-        snapshotLock.lock()
-        let picked = packLanguagesSnapshot
-        snapshotLock.unlock()
-        return Self.language(inPack: folder.lastPathComponent, picked: picked)?.code
-    }
-
-    /// The language dictation uses now, when a TinyASR pack is active.
-    public var activePackLanguage: TinyASRLanguage? {
-        activeModelID.flatMap(language(inPack:))
-    }
-
-    /// Languages of every installed pack, by name.
-    public var installedPackLanguages: [TinyASRLanguage] {
+    /// Every language of the packs on this Mac, by name.
+    public var installedTinyASRLanguages: [TinyASRLanguage] {
         TinyASRCatalog.languages.filter { state(for: $0.packID).isInstalled }
     }
 
-    /// Remembers `language` for its pack. When dictation already runs on
-    /// TinyASR, it switches to the language: at once if the pack is installed,
-    /// else as soon as it is. Any other active model stays as it is.
-    public func pickLanguage(_ language: TinyASRLanguage) {
-        if packLanguages[language.packID] != language.code {
-            packLanguages[language.packID] = language.code
-            defaults.set(packLanguages, forKey: Self.packLanguagesKey)
-            snapshotLock.lock()
-            packLanguagesSnapshot = packLanguages
-            snapshotLock.unlock()
-        }
-        guard activePackLanguage != nil else { return }
-        if state(for: language.packID).isInstalled {
-            setActive(language.packID)
+    /// What to transcribe with the model in `folder`: TinyASR codes joined with
+    /// commas, or nil when it is not a TinyASR pack. Safe from any thread.
+    public func tinyASRLanguageCodes(forModelAt folder: URL) -> String? {
+        guard TinyASRCatalog.isPack(folder.lastPathComponent) else { return nil }
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return tinyASRCodesSnapshot.joined(separator: ",")
+    }
+
+    /// Adds a language to the ones TinyASR listens for, or removes it. A
+    /// language that is not on this Mac yet joins in once it is downloaded.
+    /// The last one in use cannot be removed.
+    public func setTinyASRLanguage(_ language: TinyASRLanguage, picked: Bool) {
+        var codes = pickedTinyASRCodes
+        if picked {
+            guard !codes.contains(language.code) else { return }
+            // Takes the place of a variant that sounds the same ("ar", "ar-EG").
+            let sound = TinyASRCatalog.spokenLanguage(ofCode: language.code)
+            if let twin = codes.firstIndex(where: { TinyASRCatalog.spokenLanguage(ofCode: $0) == sound }) {
+                codes[twin] = language.code
+            } else {
+                codes.append(language.code)
+            }
         } else {
-            awaitedPackID = language.packID
+            guard tinyASRLanguages != [language] else { return }
+            codes.removeAll { $0 == language.code }
         }
+        savePicks(codes)
+        reconcileActiveModel()
+        NotificationCenter.default.post(name: .localModelsChanged, object: self)
+    }
+
+    private func savePicks(_ codes: [String]) {
+        guard codes != pickedTinyASRCodes else { return }
+        pickedTinyASRCodes = codes
+        defaults.set(codes, forKey: Self.tinyASRLanguagesKey)
+    }
+
+    private func dropPicks(ofPack id: String) {
+        let gone = TinyASRCatalog.languages(inPack: id).map(\.code)
+        savePicks(pickedTinyASRCodes.filter { !gone.contains($0) })
+    }
+
+    /// Coming from Alir 1.29: every pack on this Mac was downloaded for a
+    /// language the user speaks, so those languages are now used together, the
+    /// one that was active first.
+    private func adoptPackLanguages() {
+        let packs = installedModels.map(\.id).filter(TinyASRCatalog.isPack)
+        guard !packs.isEmpty else { return }
+        let old = defaults.dictionary(forKey: Self.packLanguagesKey) as? [String: String] ?? [:]
+        var codes: [String] = []
+        for pack in packs.filter({ $0 == activeModelID }) + packs.filter({ $0 != activeModelID }) {
+            let languages = TinyASRCatalog.languages(inPack: pack)
+            if let language = languages.first(where: { $0.code == old[pack] }) ?? languages.first {
+                codes.append(language.code)
+            }
+        }
+        savePicks(codes)
+        reconcileActiveModel()
     }
 
     // MARK: Existing models
@@ -585,8 +623,9 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
         case .success:
             resumePoints[id] = nil
             states[id] = diskState(for: model)
-            if !hasUsableActiveModel || (id == awaitedPackID && activePackLanguage != nil) {
-                awaitedPackID = nil
+            if hasUsableActiveModel {
+                reconcileActiveModel()
+            } else {
                 setActiveID(id)
             }
             NotificationCenter.default.post(name: .localModelsChanged, object: self)

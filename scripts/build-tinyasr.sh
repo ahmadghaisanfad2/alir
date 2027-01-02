@@ -6,6 +6,10 @@
 # defines TYPESTER_TINYASR. Without it Alir still builds, and Settings says
 # TinyASR is not part of this build.
 #
+# Also fetches TinyASR's language detector (tinylid.bin.gz, 3.9 MB) from Hugging
+# Face, pinned and checksummed. build-release.sh puts it in the app, so dictating
+# in several languages needs no extra download.
+#
 # Static for the same reason as llama.cpp: a hardened-runtime app signed with
 # the self-signed identity cannot load embedded dylibs (see build-llama.sh).
 #
@@ -21,6 +25,9 @@ set -euo pipefail
 
 TINYASR_COMMIT="c2e03f26442ab2e4b9e14c3919a85eede2f86d84"   # 2026-12-29
 TINYASR_REPO="https://github.com/dkaraush/tinyasr.git"
+# The same revision as the language packs (TinyASRCatalog.revision).
+DETECTOR_URL="https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/tinylid.bin.gz"
+DETECTOR_SHA256="40237963d6012b31ac8a62a3efe887f0a1a1a07ed6dd99bf0b3e48b739029876"
 export MACOSX_DEPLOYMENT_TARGET="13.0"
 TARGETS=(aarch64-apple-darwin x86_64-apple-darwin)
 
@@ -28,8 +35,21 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 OUT_DIR="$PROJECT_DIR/Vendor/tinyasr"
 XCFRAMEWORK="$OUT_DIR/tinyasr.xcframework"
-STAMP="$OUT_DIR/.built-${TINYASR_COMMIT:0:10}"
+DETECTOR="$OUT_DIR/tinylid.bin.gz"
+# The suffix changes with what this script packages, not only with the source.
+STAMP="$OUT_DIR/.built-${TINYASR_COMMIT:0:10}-2"
 WORK="$PROJECT_DIR/.build/tinyasr-${TINYASR_COMMIT:0:10}"
+
+detector_ok() {
+    [[ -f "$1" ]] && echo "$DETECTOR_SHA256  $1" | shasum -a 256 -c - >/dev/null 2>&1
+}
+if ! detector_ok "$DETECTOR"; then
+    echo "==> Fetching TinyASR's language detector..."
+    mkdir -p "$OUT_DIR"
+    curl -fsSL --retry 3 -o "$DETECTOR.partial" "$DETECTOR_URL"
+    detector_ok "$DETECTOR.partial" || { rm -f "$DETECTOR.partial"; echo "ERROR: the language detector does not match its checksum." >&2; exit 1; }
+    mv "$DETECTOR.partial" "$DETECTOR"
+fi
 
 if [[ -f "$STAMP" && -d "$XCFRAMEWORK" ]]; then
     echo "==> TinyASR ${TINYASR_COMMIT:0:10} already built: $XCFRAMEWORK"
@@ -76,10 +96,11 @@ done
 echo "==> Packaging static XCFramework..."
 lipo -create "${SLICES[@]}" -output "$STAGE/libtinyasr.a"
 lipo -info "$STAGE/libtinyasr.a"
-cp "$SRC/include/tinyasr.h" "$MODULE/"
+cp "$SRC/include/tinyasr.h" "$SRC/include/tinylid.h" "$MODULE/"
 cat > "$MODULE/module.modulemap" << 'MAP'
 module tinyasr {
     header "tinyasr.h"
+    header "tinylid.h"
     export *
 }
 MAP
@@ -87,7 +108,10 @@ MAP
 # Prove that both slices link before anything depends on them.
 cat > "$STAGE/check.c" << 'CHECK'
 #include "tinyasr.h"
-int main(void) { return tinyasr_version() == 0 || tinyasr_file_new(0, "en", 0, 0, 0) != 0; }
+#include "tinylid.h"
+int main(void) {
+    return tinyasr_version() == 0 || tinyasr_file_new(0, "en", 0, 0, 0) != 0 || tinylid_load(0, 0) != 0;
+}
 CHECK
 for ARCH in arm64 x86_64; do
     clang -arch "$ARCH" -I "$MODULE" "$STAGE/check.c" "$STAGE/libtinyasr.a" -o "$STAGE/check-$ARCH"

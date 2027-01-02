@@ -15,7 +15,8 @@ public struct TinyASRLanguage: Identifiable, Equatable, Sendable {
 
 /// TinyASR model packs (Telegram, Apache 2.0): small CPU models that each know
 /// one language or a few related ones. A recognition runs in exactly one
-/// language, so the user picks a language and Alir finds the pack.
+/// language, so the user picks languages and Alir finds the packs; with several
+/// picked, `TinyASRLanguageSwitching` tells them apart.
 ///
 /// Sizes and checksums come from the Hugging Face tree at `revision`; language
 /// codes from the header of each model file. `en-fa` is not offered: English
@@ -48,6 +49,14 @@ public enum TinyASRCatalog {
 
     public static func language(code: String) -> TinyASRLanguage? {
         languages.first { $0.code == code }
+    }
+
+    /// What a code sounds like: "ar-EG" and "ar" are both "ar", and spellings
+    /// of one language are alike too. By ear only one of them can be in use.
+    /// The two Kurdish languages are the exception: they do sound different.
+    static func spokenLanguage(ofCode code: String) -> String {
+        guard !code.hasPrefix("ku-") else { return code }
+        return String(code.prefix { $0 != "-" && $0 != "_" })
     }
 
     /// Best match for a system language such as "pt-BR" or "zh-Hant-TW".
@@ -91,7 +100,7 @@ public enum TinyASRCatalog {
             let base = language.name.components(separatedBy: " (")[0]
             if !names.contains(base) { names.append(base) }
         }
-        let summary = names.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))
+        let summary = names.inWords
         let manifest = LocalModelManifest(files: [
             file("\(name).tzf.gz", as: modelFileName, size: size, sha256: sha256),
             // In every pack, so a pack folder is complete on its own.
@@ -308,4 +317,11 @@ public enum TinyASRCatalog {
             ("am", "Amharic", "🇪🇹")
         ])
     ]
+}
+
+public extension [String] {
+    /// "Indonesian, English, and Arabic"
+    var inWords: String {
+        formatted(.list(type: .and).locale(Locale(identifier: "en_US")))
+    }
 }
