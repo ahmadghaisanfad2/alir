@@ -49,6 +49,74 @@ final class TinyASRCatalogTests: XCTestCase {
     }
 }
 
+final class TinyASRLanguageSwitchingTests: XCTestCase {
+    private typealias Switching = TinyASRLanguageSwitching
+
+    private func tone(_ seconds: Double, level: Float = 0.2) -> [Float] {
+        (0..<Int(seconds * 16_000)).map { level * sin(Float($0) * 0.2) }
+    }
+
+    /// A steady room sound, the same on every run.
+    private func room(_ seconds: Double, level: Float) -> [Float] {
+        (0..<Int(seconds * 16_000)).map { level * Float(($0 * 7919) % 200 - 100) / 100 }
+    }
+
+    private func said(_ shares: [Double], for speech: Double = 2) -> Switching.Evidence {
+        .init(shares: shares, speech: speech)
+    }
+
+    func testCutsAtPausesWithoutLosingSound() {
+        for level: Float in [0, 0.02] {
+            let samples = tone(1) + room(0.6, level: level) + tone(1) + room(0.2, level: level) + tone(1)
+            let pieces = Switching.pieces(of: samples)
+            XCTAssertEqual(pieces.count, 2, "room \(level): only the long pause counts")
+            XCTAssertEqual(pieces.first?.lowerBound, 0)
+            XCTAssertEqual(pieces.last?.upperBound, samples.count)
+            XCTAssertEqual(pieces.first?.upperBound, pieces.last?.lowerBound)
+            XCTAssertEqual(Double(pieces[0].upperBound) / 16_000, 1.3, accuracy: 0.05)
+        }
+    }
+
+    func testSilenceAndShortRecordingsAreOnePiece() {
+        XCTAssertEqual(Switching.pieces(of: []), [])
+        XCTAssertEqual(Switching.pieces(of: [0.1]), [0..<1])
+        XCTAssertEqual(Switching.pieces(of: [Float](repeating: 0, count: 50_000)), [0..<50_000])
+    }
+
+    func testClearEvidenceSwitchesLanguage() {
+        XCTAssertEqual(Switching.languages(for: [said([0.98, 0.01, 0.01]), said([0.01, 0.98, 0.01]), said([0.01, 0.01, 0.98])], previous: 0), [0, 1, 2])
+        // "Okay, sounds good" between two Indonesian sentences.
+        XCTAssertEqual(Switching.languages(for: [said([0.99, 0.01]), said([0.01, 0.99], for: 1.7), said([0.99, 0.01])], previous: 0), [0, 1, 0])
+    }
+
+    func testUnclearPiecesFollowTheirNeighbours() {
+        XCTAssertEqual(Switching.languages(for: [said([0.99, 0.01]), said([0.3, 0.7]), said([0.99, 0.01])], previous: 1), [0, 0, 0])
+        XCTAssertEqual(Switching.languages(for: [said([0.01, 0.99]), .none(languages: 2)], previous: 0), [1, 1])
+        // A fraction of a second proves little, however sure the detector is.
+        XCTAssertEqual(Switching.languages(for: [said([0.99, 0.01]), said([0.01, 0.99], for: 0.3), said([0.99, 0.01])], previous: 0), [0, 0, 0])
+    }
+
+    func testAnUnclearStartContinuesInThePreviousLanguage() {
+        // "Halo", measured.
+        XCTAssertEqual(Switching.languages(for: [said([0.43, 0.57], for: 0.7)], previous: 0), [0])
+        XCTAssertEqual(Switching.languages(for: [said([0.43, 0.57], for: 0.7)], previous: 1), [1])
+        XCTAssertEqual(Switching.languages(for: [.none(languages: 3)], previous: 2), [2])
+        XCTAssertEqual(Switching.languages(for: [said([0.01, 0.99], for: 0.8)], previous: 0), [1])
+        XCTAssertEqual(Switching.languages(for: [], previous: 0), [])
+    }
+
+    func testNeighboursInOneLanguageAreRecognizedTogether() {
+        XCTAssertEqual(
+            Switching.runs(pieces: [0..<5, 5..<9, 9..<12], languages: [0, 0, 1]),
+            [.init(language: 0, samples: 0..<9), .init(language: 1, samples: 9..<12)]
+        )
+    }
+
+    func testSpokenLanguageOfACode() {
+        XCTAssertEqual(["ar-EG", "ar", "sr_latn", "ku-Sorani", "zh-Hant"].map(TinyASRCatalog.spokenLanguage(ofCode:)), ["ar", "ar", "sr", "ku-Sorani", "zh"])
+    }
+}
+
 final class TinyASRTextTests: XCTestCase {
     private func join(_ json: String) throws -> String {
         TinyASRText.join(try TinyASRText.words(fromJSON: json))
@@ -145,86 +213,112 @@ final class TinyASRStoreTests: XCTestCase {
         try XCTUnwrap(TinyASRCatalog.language(code: code))
     }
 
-    func testPickedLanguageIsUsedAndRemembered() async throws {
+    private func codes(_ store: LocalModelStore) -> [String] { store.tinyASRLanguages.map(\.code) }
+
+    private func get(_ store: LocalModelStore, _ code: String, _ fixture: FakeModelFixture) async throws {
+        store.setTinyASRLanguage(try language(code), picked: true)
+        await install(store, fixture)
+    }
+
+    func testPickedLanguagesAreUsedTogetherAndRemembered() async throws {
         let store = makeStore()
-        // Picked before the download finishes, as in Settings.
-        store.pickLanguage(try language("ms"))
-        await install(store, indonesian)
-        XCTAssertEqual(store.activePackLanguage?.code, "ms")
+        try await get(store, "ms", indonesian)
+        XCTAssertEqual(codes(store), ["ms"])
+        store.setTinyASRLanguage(try language("ar-EG"), picked: true)
+        XCTAssertEqual(codes(store), ["ms"], "not downloaded yet")
+        await install(store, arabic)
+        XCTAssertEqual(codes(store), ["ms", "ar-EG"])
+        XCTAssertEqual(store.activeModelName, "TinyASR (Malay and Arabic (Egypt))")
+
         let folder = try XCTUnwrap(store.activeModelFolder)
-        XCTAssertEqual(store.packLanguageCode(forModelAt: folder), "ms")
+        XCTAssertEqual(folder.lastPathComponent, indonesian.model.id)
+        XCTAssertEqual(store.tinyASRLanguageCodes(forModelAt: folder), "ms,ar-EG")
+        XCTAssertNil(store.tinyASRLanguageCodes(forModelAt: URL(fileURLWithPath: "/nope/whisper-tiny")))
 
         let relaunched = makeStore()
-        XCTAssertEqual(relaunched.activePackLanguage?.code, "ms")
-        XCTAssertEqual(relaunched.packLanguageCode(forModelAt: folder), "ms")
+        XCTAssertEqual(codes(relaunched), ["ms", "ar-EG"])
+        XCTAssertEqual(relaunched.tinyASRLanguageCodes(forModelAt: folder), "ms,ar-EG")
     }
 
     func testAPackStartsWithItsMainLanguage() async {
         let store = makeStore()
         await install(store, indonesian)
-        XCTAssertEqual(store.activePackLanguage?.code, "id")
-        XCTAssertEqual(store.installedPackLanguages.map(\.code), ["id", "ms"])
+        XCTAssertEqual(codes(store), ["id"])
+        XCTAssertEqual(store.installedTinyASRLanguages.map(\.code), ["id", "ms"])
     }
 
-    func testLookingAtAnUninstalledLanguageLeavesDictationAlone() async throws {
+    func testVariantsThatSoundTheSameReplaceEachOther() async throws {
         let store = makeStore()
-        await install(store, indonesian)
-        store.pickLanguage(try language("ar"))
-        XCTAssertEqual(store.activeModelID, indonesian.model.id)
-        XCTAssertEqual(store.activePackLanguage?.code, "id")
+        try await get(store, "ar", arabic)
+        try await get(store, "id", indonesian)
+        store.setTinyASRLanguage(try language("ar-EG"), picked: true)
+        XCTAssertEqual(codes(store), ["ar-EG", "id"])
+        store.setTinyASRLanguage(try language("ms"), picked: true)
+        XCTAssertEqual(codes(store), ["ar-EG", "id", "ms"])
     }
 
-    func testPickingAnInstalledLanguageSwitchesPacks() async throws {
+    func testUncheckingMovesOnAndKeepsTheLastLanguage() async throws {
         let store = makeStore()
-        await install(store, indonesian)
-        await install(store, arabic)
-        XCTAssertEqual(store.activePackLanguage?.code, "id", "a second download does not take over")
-        store.pickLanguage(try language("ar-EG"))
+        try await get(store, "id", indonesian)
+        try await get(store, "ar", arabic)
+        store.setTinyASRLanguage(try language("id"), picked: false)
+        XCTAssertEqual(codes(store), ["ar"])
         XCTAssertEqual(store.activeModelID, arabic.model.id)
-        XCTAssertEqual(store.activePackLanguage?.code, "ar-EG")
-        store.pickLanguage(try language("ms"))
-        XCTAssertEqual(store.activePackLanguage?.code, "ms")
+        XCTAssertEqual(store.activeModelFolder?.lastPathComponent, arabic.model.id)
+        store.setTinyASRLanguage(try language("ar"), picked: false)
+        XCTAssertEqual(codes(store), ["ar"])
     }
 
-    func testALanguagePickedBeforeItsDownloadIsUsedOnceInstalled() async throws {
+    func testALanguageUncheckedWhileDownloadingStaysUnchecked() async throws {
         let store = makeStore()
-        await install(store, indonesian)
-        store.pickLanguage(try language("ar-EG"))
-        XCTAssertEqual(store.activePackLanguage?.code, "id")
-        await install(store, arabic)
-        XCTAssertEqual(store.activePackLanguage?.code, "ar-EG")
+        try await get(store, "id", indonesian)
+        store.setTinyASRLanguage(try language("ar"), picked: true)
+        let task = store.install(arabic.model.id)
+        store.setTinyASRLanguage(try language("ar"), picked: false)
+        await task?.value
+        XCTAssertTrue(store.state(for: arabic.model.id).isInstalled)
+        XCTAssertEqual(codes(store), ["id"])
     }
 
-    func testReturningToAnotherLanguageCancelsTheSwitch() async throws {
-        let store = makeStore()
-        await install(store, indonesian)
-        store.pickLanguage(try language("ar"))
-        store.pickLanguage(try language("ms"))
-        await install(store, arabic)
-        XCTAssertEqual(store.activePackLanguage?.code, "ms")
-    }
-
-    func testPickingALanguageDoesNotReplaceWhisper() async throws {
+    func testCheckingALanguageDoesNotReplaceWhisper() async throws {
         let store = makeStore()
         await install(store, whisper)
-        await install(store, indonesian)
-        store.pickLanguage(try language("ms"))
+        try await get(store, "ms", indonesian)
         XCTAssertEqual(store.activeModelID, whisper.model.id)
-        XCTAssertNil(store.activePackLanguage)
-        XCTAssertNil(store.packLanguageCode(forModelAt: try XCTUnwrap(store.activeModelFolder)))
+        XCTAssertFalse(store.isTinyASRActive)
+        XCTAssertNil(store.tinyASRLanguageCodes(forModelAt: try XCTUnwrap(store.activeModelFolder)))
         store.setActive(indonesian.model.id)
-        XCTAssertEqual(store.activePackLanguage?.code, "ms")
+        XCTAssertTrue(store.isTinyASRActive)
+        XCTAssertEqual(codes(store), ["ms"])
     }
 
-    func testDeletingAPackPrefersAMultilingualModelOverAnotherLanguage() async {
+    func testDeletingAPackKeepsTheOtherLanguagesThenFallsBack() async throws {
         let store = makeStore()
-        await install(store, indonesian)
-        await install(store, arabic)
+        try await get(store, "id", indonesian)
+        try await get(store, "ar", arabic)
         await install(store, whisper)
         store.delete(indonesian.model.id)
-        XCTAssertEqual(store.activeModelID, whisper.model.id)
-        store.delete(whisper.model.id)
         XCTAssertEqual(store.activeModelID, arabic.model.id)
+        XCTAssertEqual(store.pickedTinyASRCodes, ["ar"])
+        store.delete(arabic.model.id)
+        XCTAssertEqual(store.activeModelID, whisper.model.id)
+        XCTAssertEqual(store.pickedTinyASRCodes, [])
+    }
+
+    func testAdoptsTheLanguagesOfAlir129() async throws {
+        let old = makeStore()
+        await install(old, whisper)
+        await install(old, indonesian)
+        await install(old, arabic)
+        for active in [whisper, arabic] {
+            defaults.removeObject(forKey: "tinyASRLanguages")
+            defaults.set(["tinyasr-id-ms": "ms", "tinyasr-ja": "ja"], forKey: "tinyASRPackLanguages")
+            defaults.set(active.model.id, forKey: "localActiveModelID")
+            let store = makeStore()
+            XCTAssertEqual(codes(store), active.model.id == arabic.model.id ? ["ar", "ms"] : ["ms", "ar"])
+            XCTAssertEqual(store.activeModelID, active.model.id)
+            XCTAssertEqual(codes(makeStore()), codes(store))
+        }
     }
 
     func testPacksAreNotRankedAgainstWhisper() {
@@ -259,12 +353,12 @@ final class TinyASRRoutingTests: XCTestCase {
         XCTAssertEqual(kit.releases, 0)
     }
 
-    func testClientSendsThePackLanguageNotTheHints() {
+    func testClientSendsTheTinyASRLanguagesNotTheHints() {
         let engine = StubEngine("halo")
         let client = LocalWhisperClient(
             engine: engine,
             modelFolder: { URL(fileURLWithPath: "/nope/tinyasr-id-ms", isDirectory: true) },
-            packLanguage: { _ in "ms" },
+            tinyASRLanguages: { _ in "ms,ar" },
             languageHints: { ["en"] },
             promptTerms: { [] }
         )
@@ -274,7 +368,7 @@ final class TinyASRRoutingTests: XCTestCase {
         client.sendAudio(Data(repeating: 0, count: 3_200))
         client.sendFinalize()
         wait(for: [finalized], timeout: 2)
-        XCTAssertEqual(engine.languages, ["ms"])
+        XCTAssertEqual(engine.languages, ["ms,ar"])
     }
 }
 
@@ -333,6 +427,17 @@ final class TinyASREngineTests: XCTestCase {
             XCTFail("TinyASR needs a language")
         } catch is LocalTranscriptionError {}
         await engine.releaseModel()
+    }
+
+    /// The detector as shipped knows every language Alir offers.
+    func testDetectorKnowsEveryLanguage() throws {
+        guard let pack = ProcessInfo.processInfo.environment["ALIR_TINYASR_PACK"] else { throw XCTSkip("needs a downloaded pack") }
+        let vad = try Gunzip.unpack(Data(contentsOf: URL(fileURLWithPath: pack).appendingPathComponent(TinyASRCatalog.voiceDetectorFileName)))
+        XCTAssertThrowsError(try TinyASRLanguageDetector(file: nil, voiceDetector: vad, threads: 1))
+        let detector = try TinyASRLanguageDetector(file: TinyASRLanguageDetector.bundledFile, voiceDetector: vad, threads: 2)
+        for language in TinyASRCatalog.languages {
+            XCTAssertTrue(detector.classes.contains(TinyASRCatalog.spokenLanguage(ofCode: language.code)), language.code)
+        }
     }
 
     private func assertFails(_ engine: TinyASREngine, _ folder: URL, _ expected: LocalTranscriptionError) async {

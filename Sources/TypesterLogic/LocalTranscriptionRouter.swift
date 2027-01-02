@@ -49,8 +49,12 @@ public actor LocalTranscriptionRouter: LocalTranscriptionEngine {
     }
 
     public func prepare(modelFolder: URL) async {
+        await prepare(modelFolder: modelFolder, language: nil)
+    }
+
+    public func prepare(modelFolder: URL, language: String?) async {
         guard let engine = try? await engine(for: modelFolder) else { return }
-        await engine.prepare(modelFolder: modelFolder)
+        await engine.prepare(modelFolder: modelFolder, language: language)
     }
 
     public func transcribe(samples: [Float], language: String?, prompt: String?, modelFolder: URL) async throws -> String {

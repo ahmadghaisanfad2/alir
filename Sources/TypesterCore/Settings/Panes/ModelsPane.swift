@@ -231,7 +231,13 @@ struct ModelsPane: View {
 
     private func deleteMessage(for model: LocalModel) -> String {
         var text = "This removes \(model.name) from this Mac. You can download it again later."
-        if store.activeModelID == model.id {
+        let inUse = store.tinyASRLanguages
+        let remaining = inUse.filter { $0.packID != model.id }
+        if store.isTinyASRActive, model.family == .tinyASR, !remaining.isEmpty {
+            if remaining != inUse {
+                text += " TinyASR will keep transcribing \(remaining.map(\.name).inWords)."
+            }
+        } else if store.activeModelID == model.id {
             let nextExternal = store.externalModels.first { store.state(for: $0.id).isInstalled }
             if let next = store.fallbackModel(excluding: model.id) {
                 text += " Local transcription will switch to \(next.name)."
