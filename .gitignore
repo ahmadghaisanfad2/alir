@@ -4,5 +4,6 @@
 dist/
 .cursor/
 Vendor/llama/
+Vendor/tinyasr/
 .wrangler/
 node_modules/

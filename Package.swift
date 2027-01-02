@@ -23,6 +23,13 @@ let hasWhisperCpp = hasLlama && FileManager.default.fileExists(
 )
 let whisperCppSettings: [SwiftSetting] = hasWhisperCpp ? [.define("TYPESTER_WHISPERCPP")] : []
 
+// TinyASR (Local provider): built the same way by scripts/build-tinyasr.sh.
+let tinyASRPath = "Vendor/tinyasr/tinyasr.xcframework"
+let hasTinyASR = FileManager.default.fileExists(atPath: "\(packageDir)/\(tinyASRPath)")
+let tinyASRTargets: [Target] = hasTinyASR ? [.binaryTarget(name: "tinyasr", path: tinyASRPath)] : []
+let tinyASRDependencies: [Target.Dependency] = hasTinyASR ? ["tinyasr"] : []
+let tinyASRSettings: [SwiftSetting] = hasTinyASR ? [.define("TYPESTER_TINYASR")] : []
+
 let package = Package(
     name: "typester",
     platforms: [.macOS(.v13)],
@@ -31,7 +38,7 @@ let package = Package(
         // catalog and loading code are written against this release.
         .package(url: "https://github.com/argmaxinc/WhisperKit.git", exact: "1.1.1")
     ],
-    targets: llamaTargets + [
+    targets: llamaTargets + tinyASRTargets + [
         // Objective-C shims for AVFAudio calls that raise NSExceptions
         .target(
             name: "TypesterObjC",
@@ -43,9 +50,9 @@ let package = Package(
             dependencies: [
                 "TypesterObjC",
                 .product(name: "WhisperKit", package: "WhisperKit")
-            ] + llamaDependencies,
+            ] + llamaDependencies + tinyASRDependencies,
             path: "Sources/TypesterLogic",
-            swiftSettings: whisperCppSettings
+            swiftSettings: whisperCppSettings + tinyASRSettings
         ),
         // SwiftUI / AppKit UI (requires SwiftUI macro plugins; CI / full Xcode)
         .target(
@@ -67,7 +74,7 @@ let package = Package(
             name: "TypesterTests",
             dependencies: ["TypesterCore", "TypesterObjC"],
             path: "Tests",
-            swiftSettings: whisperCppSettings
+            swiftSettings: whisperCppSettings + tinyASRSettings
         ),
         // CLI smoke checks for environments without XCTest (Command Line Tools only)
         .executableTarget(

@@ -69,6 +69,14 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
     @Published public private(set) var hardware: HardwareProfile
     /// whisper.cpp model files added from disk, in the order they were added.
     @Published public private(set) var externalModels: [LocalExternalModel] = []
+    /// The language picked in each TinyASR pack, by pack id. Kept per pack so
+    /// that looking at another language's pack never changes the language of
+    /// the one in use.
+    @Published public private(set) var packLanguages: [String: String] = [:]
+    /// Pack of a language picked while dictating with TinyASR but not
+    /// downloaded yet. It takes over once installed, so the language shown as
+    /// picked is the one in use.
+    private var awaitedPackID: String?
 
     public let catalog: [LocalModel]
     public let modelsDirectory: URL
@@ -85,10 +93,12 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
 
     private let snapshotLock = NSLock()
     private var activeFolderSnapshot: URL?
+    private var packLanguagesSnapshot: [String: String] = [:]
 
     private let activeModelKey: String
     /// Where the external models are remembered; nil for stores without them.
     private let externalModelsKey: String?
+    private static let packLanguagesKey = "tinyASRPackLanguages"
     /// Seconds between progress updates sent to SwiftUI.
     private static let progressInterval: TimeInterval = 1.0 / 15
 
@@ -97,7 +107,7 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
         transport: LocalModelTransport = URLSessionModelTransport(),
         defaults: UserDefaults = .standard,
         fileManager: FileManager = .default,
-        catalog: [LocalModel] = LocalModelCatalog.all,
+        catalog: [LocalModel] = LocalModelCatalog.all + TinyASRCatalog.packs,
         retryDelay: @escaping @Sendable (Int) async -> Void = { attempt in
             try? await Task.sleep(nanoseconds: UInt64(attempt) * 1_000_000_000)
         },
@@ -117,6 +127,8 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
         self.externalModelsKey = externalModelsKey
         self.activeModelID = defaults.string(forKey: activeModelKey)
         self.externalModels = Self.loadExternalModels(defaults: defaults, key: externalModelsKey)
+        self.packLanguages = defaults.dictionary(forKey: Self.packLanguagesKey) as? [String: String] ?? [:]
+        self.packLanguagesSnapshot = packLanguages
         emptyTrash()
         refresh()
     }
@@ -166,9 +178,11 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
         activeModelID.flatMap(externalModel(for:))
     }
 
-    /// Name of the active model, catalog or added.
+    /// Name of the active model, catalog or added. For a TinyASR pack, the
+    /// language in use rather than every language it holds.
     public var activeModelName: String? {
-        activeModel?.name ?? activeExternalModel?.displayName
+        if let language = activePackLanguage { return "TinyASR (\(language.name))" }
+        return activeModel?.name ?? activeExternalModel?.displayName
     }
 
     public func externalModel(for id: String) -> LocalExternalModel? {
@@ -188,8 +202,19 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
         return activeFolderSnapshot
     }
 
+    /// Models to compare with each other for this Mac. TinyASR packs are
+    /// chosen by language instead and suit every Mac, so they are left out.
     public var assessments: [LocalModelAssessment] {
-        LocalModelRecommender.assess(catalog, on: hardware)
+        LocalModelRecommender.assess(catalog.filter { $0.family != .tinyASR }, on: hardware)
+    }
+
+    /// The installed catalog model to use when `id` goes away: the most
+    /// accurate one. A TinyASR pack only when nothing else is installed, as it
+    /// may not know the language the user speaks.
+    public func fallbackModel(excluding id: String? = nil) -> LocalModel? {
+        let candidates = installedModels.filter { $0.id != id }
+        let general = candidates.filter { $0.family != .tinyASR }
+        return (general.isEmpty ? candidates : general).max { $0.accuracy < $1.accuracy }
     }
 
     // MARK: Refresh
@@ -279,7 +304,7 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
             active = nil
         }
         if active == nil {
-            active = installedModels.max { $0.accuracy < $1.accuracy }?.id
+            active = fallbackModel()?.id
                 ?? externalModels.first { state(for: $0.id).isInstalled }?.id
         }
         setActiveID(active)
@@ -309,6 +334,7 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
     /// Makes an installed model the one Local transcription uses.
     public func setActive(_ id: String) {
         guard state(for: id).isInstalled else { return }
+        awaitedPackID = nil
         setActiveID(id)
         NotificationCenter.default.post(name: .localModelsChanged, object: self)
     }
@@ -416,6 +442,57 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
         )
     }
 
+    // MARK: TinyASR languages
+
+    /// The language a pack transcribes in: the one picked for it, else its
+    /// main language.
+    public func language(inPack id: String) -> TinyASRLanguage? {
+        Self.language(inPack: id, picked: packLanguages)
+    }
+
+    private static func language(inPack id: String, picked: [String: String]) -> TinyASRLanguage? {
+        let languages = TinyASRCatalog.languages(inPack: id)
+        return languages.first { $0.code == picked[id] } ?? languages.first
+    }
+
+    /// TinyASR code for the model in `folder`, or nil when it is not a TinyASR
+    /// pack. Safe from any thread.
+    public func packLanguageCode(forModelAt folder: URL) -> String? {
+        snapshotLock.lock()
+        let picked = packLanguagesSnapshot
+        snapshotLock.unlock()
+        return Self.language(inPack: folder.lastPathComponent, picked: picked)?.code
+    }
+
+    /// The language dictation uses now, when a TinyASR pack is active.
+    public var activePackLanguage: TinyASRLanguage? {
+        activeModelID.flatMap(language(inPack:))
+    }
+
+    /// Languages of every installed pack, by name.
+    public var installedPackLanguages: [TinyASRLanguage] {
+        TinyASRCatalog.languages.filter { state(for: $0.packID).isInstalled }
+    }
+
+    /// Remembers `language` for its pack. When dictation already runs on
+    /// TinyASR, it switches to the language: at once if the pack is installed,
+    /// else as soon as it is. Any other active model stays as it is.
+    public func pickLanguage(_ language: TinyASRLanguage) {
+        if packLanguages[language.packID] != language.code {
+            packLanguages[language.packID] = language.code
+            defaults.set(packLanguages, forKey: Self.packLanguagesKey)
+            snapshotLock.lock()
+            packLanguagesSnapshot = packLanguages
+            snapshotLock.unlock()
+        }
+        guard activePackLanguage != nil else { return }
+        if state(for: language.packID).isInstalled {
+            setActive(language.packID)
+        } else {
+            awaitedPackID = language.packID
+        }
+    }
+
     // MARK: Existing models
 
     /// Adds a whisper.cpp model file the user already has. The file is
@@ -508,7 +585,8 @@ public final class LocalModelStore: ObservableObject, @unchecked Sendable {
         case .success:
             resumePoints[id] = nil
             states[id] = diskState(for: model)
-            if !hasUsableActiveModel {
+            if !hasUsableActiveModel || (id == awaitedPackID && activePackLanguage != nil) {
+                awaitedPackID = nil
                 setActiveID(id)
             }
             NotificationCenter.default.post(name: .localModelsChanged, object: self)

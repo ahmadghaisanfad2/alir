@@ -4,6 +4,11 @@ All notable changes to Alir (formerly Typester) are documented in this file.
 
 ## [Unreleased]
 
+## [1.29.0] — 2026-12-31
+
+### Added
+- **TinyASR for on-device dictation, in the language you pick.** A second engine in the **Local** provider, next to Whisper: small, fast models by Telegram (32–42 MB per language pack) that run on the processor, so they also suit Intel Macs. Choose your language in Settings → Models → TinyASR (94 languages and regional variants, including Indonesian, Malay, Arabic and English) and Alir downloads the pack that knows it. Switch between the languages on your Mac from the menu bar or Settings → Provider. Each dictation runs in one language; for several at once, keep using Whisper. Very short dictations of a word or two are less reliable.
+
 ## [1.28.2] — 2026-12-08
 
 ### Fixed

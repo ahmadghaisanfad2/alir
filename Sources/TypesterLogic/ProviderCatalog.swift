@@ -27,7 +27,7 @@ public extension STTProviderType {
         case .openrouter:
             return "Many transcription models behind one key; text arrives after you stop"
         case .local:
-            return "Whisper on your Mac: free, private, no API key. Text arrives after you stop"
+            return "Whisper or TinyASR on your Mac: free, private, no API key. Text arrives after you stop"
         }
     }
 

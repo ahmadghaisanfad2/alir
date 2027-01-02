@@ -21,7 +21,7 @@ struct FakeModelFixture {
     /// Contents served for each file, by remote path.
     let contents: [String: Data]
 
-    static func make(id: String = "fake-model", accuracy: Int = 3, fileCount: Int = 3) -> FakeModelFixture {
+    static func make(id: String = "fake-model", accuracy: Int = 3, fileCount: Int = 3, family: LocalModelFamily = .whisper) -> FakeModelFixture {
         var files: [LocalModelFile] = []
         var contents: [String: Data] = [:]
         for index in 0..<fileCount {
@@ -40,7 +40,7 @@ struct FakeModelFixture {
         let model = LocalModel(
             id: id,
             name: "Fake \(id)",
-            family: .whisper,
+            family: family,
             manifest: LocalModelManifest(files: files),
             memoryBytes: 1 << 20,
             minimumSystemMemoryBytes: 1,

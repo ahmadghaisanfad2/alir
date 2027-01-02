@@ -4,7 +4,8 @@ import Foundation
 public protocol LocalTranscriptionEngine: AnyObject, Sendable {
     /// Transcribes 16 kHz mono samples in [-1, 1].
     /// - Parameters:
-    ///   - language: ISO 639-1 code to force, or `nil` to detect.
+    ///   - language: Language code to force, or `nil` to detect. TinyASR packs
+    ///     need one and use their own codes (`TinyASRLanguage.code`).
     ///   - prompt: Words to bias recognition toward (dictionary terms).
     func transcribe(samples: [Float], language: String?, prompt: String?, modelFolder: URL) async throws -> String
     /// Loads the model ahead of time so the first dictation is not slowed by it.
@@ -74,6 +75,7 @@ public final class LocalWhisperClient: STTProvider {
 
     private let engine: LocalTranscriptionEngine
     private let modelFolder: () -> URL?
+    private let packLanguage: (URL) -> String?
     private let languageHints: () -> [String]
     private let promptTerms: () -> [String]
 
@@ -86,11 +88,13 @@ public final class LocalWhisperClient: STTProvider {
     public init(
         engine: LocalTranscriptionEngine = LocalTranscriptionRouter.shared,
         modelFolder: @escaping () -> URL? = { LocalModelStore.shared.activeModelFolder },
+        packLanguage: @escaping (URL) -> String? = { LocalModelStore.shared.packLanguageCode(forModelAt: $0) },
         languageHints: @escaping () -> [String] = { SettingsStore.shared.languageHints },
         promptTerms: @escaping () -> [String] = { SettingsStore.shared.sonioxTerms }
     ) {
         self.engine = engine
         self.modelFolder = modelFolder
+        self.packLanguage = packLanguage
         self.languageHints = languageHints
         self.promptTerms = promptTerms
     }
@@ -209,7 +213,9 @@ public final class LocalWhisperClient: STTProvider {
             return
         }
 
-        let language = Self.whisperLanguage(for: languageHints())
+        // A TinyASR pack runs in the language picked for it; the language
+        // hints belong to the multilingual models.
+        let language = packLanguage(folder) ?? Self.whisperLanguage(for: languageHints())
         let prompt = Self.prompt(for: promptTerms())
         let engine = self.engine
         Debug.log("Local: transcribing \(pcm.count / 2) samples with \(folder.lastPathComponent), language=\(language ?? "auto")")

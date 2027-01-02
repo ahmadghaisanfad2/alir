@@ -38,6 +38,8 @@ struct ModelsPane: View {
             }
         }
 
+        TinyASRGroup(store: store, onDelete: { pendingDelete = $0 })
+
         ExistingModelsGroup(store: store)
 
         cleanupGroup
@@ -87,7 +89,7 @@ struct ModelsPane: View {
         let hardware = store.hardware
         return SettingsGroup(
             "This Mac",
-            footer: "Local runs Whisper on your Mac: free, private, and no API key. Text arrives after you stop speaking. Models are saved in Application Support.",
+            footer: "Local runs Whisper or TinyASR on your Mac: free, private, and no API key. Text arrives after you stop speaking. Models are saved in Application Support.",
             anchor: .thisMac
         ) {
             SettingsCardContent {
@@ -230,9 +232,8 @@ struct ModelsPane: View {
     private func deleteMessage(for model: LocalModel) -> String {
         var text = "This removes \(model.name) from this Mac. You can download it again later."
         if store.activeModelID == model.id {
-            let others = store.installedModels.filter { $0.id != model.id }
             let nextExternal = store.externalModels.first { store.state(for: $0.id).isInstalled }
-            if let next = others.max(by: { $0.accuracy < $1.accuracy }) {
+            if let next = store.fallbackModel(excluding: model.id) {
                 text += " Local transcription will switch to \(next.name)."
             } else if let nextExternal {
                 text += " Local transcription will switch to \(nextExternal.displayName)."
